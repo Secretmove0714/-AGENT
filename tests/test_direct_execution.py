@@ -18,7 +18,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "cargo_agent_lc"
 MODULES = ["__init__.py", "agent.py", "app.py", "audit.py", "config.py", "console.py",
-           "auth.py", "llm_factory.py", "memory.py", "models.py", "multi_agent.py", "nlu.py",
+           "auth.py", "knowledge.py", "llm_factory.py", "memory.py", "models.py",
+           "multi_agent.py", "nlu.py",
            "pg_store.py", "risk.py", "store.py", "tools.py"]
 
 

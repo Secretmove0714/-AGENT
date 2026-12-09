@@ -48,7 +48,8 @@ class TestAuthentication(unittest.TestCase):
 
     def test_all_business_endpoints_require_login(self) -> None:
         get_paths = ["/history", "/stock", "/dashboard", "/tickets",
-                     "/tools", "/agents", "/audit"]
+                     "/tools", "/agents", "/audit", "/knowledge/status",
+                     "/knowledge/search?q=FEFO"]
         for path in get_paths:
             with self.subTest(path=path):
                 response = self.client.get(path)

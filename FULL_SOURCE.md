@@ -1,6 +1,6 @@
 # 货物管理多 Agent · 全量源码合集
 
-> 生成时间：2026-12-09 00:20　|　文件 30 个　|　代码 7,194 行
+> 生成时间：2026-12-09 17:40　|　文件 36 个　|　代码 7,885 行
 >
 > 本文档按「阅读顺序」而非目录顺序编排：先看入口，再看配置与模型，
 > 然后数据层、能力层、编排层、接入层，最后是工程配置与测试。
@@ -36,40 +36,49 @@
 - `09` cargo_agent_lc/risk.py — 三层前置闸门 + 执行后回读校验
 - `10` cargo_agent_lc/nlu.py — 规则意图分类与槽位抽取（不调模型）
 - `11` cargo_agent_lc/memory.py — 会话态、待补槽位、幂等指纹，LRU 淘汰
-- `12` cargo_agent_lc/multi_agent.py — 多 Agent 注册、权限、提案、风控与 trace
-- `13` cargo_agent_lc/agent.py — 多 Agent 入口、结果渲染、审批续跑
+- `12` cargo_agent_lc/knowledge.py — 本地 RAG 文档切分、BM25 检索和来源引用
+- `13` cargo_agent_lc/multi_agent.py — 多 Agent 注册、权限、提案、风控与 trace
+- `14` cargo_agent_lc/agent.py — 多 Agent 入口、结果渲染、审批续跑
 
 **接入层** — HTTP 协议转换与 Web 前端
 
-- `14` cargo_agent_lc/__init__.py — 包导出
-- `15` cargo_agent_lc/auth.py — 密码登录、签名 Session、角色和失败限流
-- `16` cargo_agent_lc/app.py — FastAPI 认证路由、业务 API 和全局异常兜底
-- `17` static/index.html — Web 聊天前端（单文件，零外部依赖）
-- `18` static/login.html — 密码登录页面（单文件，零外部依赖）
+- `15` cargo_agent_lc/__init__.py — 包导出
+- `16` cargo_agent_lc/auth.py — 密码登录、签名 Session、角色和失败限流
+- `17` cargo_agent_lc/app.py — FastAPI 认证路由、业务 API 和全局异常兜底
+- `18` static/index.html — Web 聊天前端（单文件，零外部依赖）
+- `19` static/login.html — 密码登录页面（单文件，零外部依赖）
 
 **工程配置** — 依赖、环境变量样例、忽略规则
 
-- `19` requirements.txt — Python 依赖
-- `20` requirements-dev.txt — 测试依赖
-- `21` .env.example — 环境变量样例（DB_URL / LLM_* / 审计与快照）
-- `22` .gitignore — 忽略规则
+- `20` requirements.txt — Python 依赖
+- `21` requirements-dev.txt — 测试依赖
+- `22` .env.example — 环境变量样例（DB_URL / LLM_* / 审计与快照）
+- `23` .gitignore — 忽略规则
 
 **测试** — 领域、Agent 边界、持久化、并发、HTTP 与 PostgreSQL
 
-- `23` tests/test_auth.py — 密码登录、Session、角色权限、CSRF 和限流
-- `24` tests/test_lc_flow.py — 领域行为 + agent 图离线验证（假模型）
-- `25` tests/test_optimizations.py — 持久化、内存上限、并发安全、HTTP 层
-- `26` tests/test_direct_execution.py — 模块直接运行与编码兼容
-- `27` tests/test_pg_store.py — PostgreSQL 数据层（库不可达时自动跳过）
+- `24` tests/test_auth.py — 密码登录、Session、角色权限、CSRF 和限流
+- `25` tests/test_knowledge.py — RAG 检索、知识 Agent 路由和 HTTP 权限
+- `26` tests/test_lc_flow.py — 领域行为 + agent 图离线验证（假模型）
+- `27` tests/test_optimizations.py — 持久化、内存上限、并发安全、HTTP 层
+- `28` tests/test_direct_execution.py — 模块直接运行与编码兼容
+- `29` tests/test_pg_store.py — PostgreSQL 数据层（库不可达时自动跳过）
 
 **验收程序** — 独立运行的项目验收测试器
 
-- `28` acceptance_test.py — 业务、Agent 边界与在线服务验收
+- `30` acceptance_test.py — 业务、Agent 边界与在线服务验收
+
+**知识库** — 本地 RAG 文档语料
+
+- `31` knowledge/仓储操作规范.md — 库存查询、入出调盘和 FEFO 规则
+- `32` knowledge/审批与安全规则.md — 角色、审批、幂等和安全边界
+- `33` knowledge/系统使用说明.md — 登录、业务操作和 trace 使用方式
+- `34` knowledge/常见问题.md — 常见异常与规则问答
 
 **附录：项目说明** — README 全文（安装、接口、上线 checklist）
 
-- `29` README.md — 项目说明与使用方式
-- `30` MULTI_AGENT_DESIGN.md — 多 Agent 需求、权限与验收标准
+- `35` README.md — 项目说明与使用方式
+- `36` MULTI_AGENT_DESIGN.md — 多 Agent 需求、权限与验收标准
 
 ## 文件索引
 
@@ -78,34 +87,40 @@
 | 01 | `main.py` | 131 | CLI 入口：6 个演示场景 + 交互对话 |
 | 02 | `run_server.py` | 28 | uvicorn 启动器，支持 --host / --port / --reload |
 | 03 | `cargo_agent_lc/config.py` | 58 | 安全库存、角色配额、效期窗口、内存上限 |
-| 04 | `cargo_agent_lc/models.py` | 168 | Intent / StockLine / ParsedIntent / RiskDecision 等 |
+| 04 | `cargo_agent_lc/models.py` | 169 | Intent / StockLine / ParsedIntent / RiskDecision 等 |
 | 05 | `cargo_agent_lc/seed_data.py` | 211 | 多品类演示商品与大规模库存种子 |
 | 06 | `cargo_agent_lc/store.py` | 451 | 内存台账 + JSON 快照，锁内完成校验与扣减 |
 | 07 | `cargo_agent_lc/pg_store.py` | 493 | PostgreSQL 台账，行锁事务 + 原子序列号 |
-| 08 | `cargo_agent_lc/tools.py` | 347 | @tool 定义 + _guarded_write（幂等/闸门/回读） |
+| 08 | `cargo_agent_lc/tools.py` | 349 | @tool 定义 + _guarded_write（幂等/闸门/回读） |
 | 09 | `cargo_agent_lc/risk.py` | 190 | 三层前置闸门 + 执行后回读校验 |
-| 10 | `cargo_agent_lc/nlu.py` | 144 | 规则意图分类与槽位抽取（不调模型） |
+| 10 | `cargo_agent_lc/nlu.py` | 152 | 规则意图分类与槽位抽取（不调模型） |
 | 11 | `cargo_agent_lc/memory.py` | 117 | 会话态、待补槽位、幂等指纹，LRU 淘汰 |
-| 12 | `cargo_agent_lc/multi_agent.py` | 646 | 多 Agent 注册、权限、提案、风控与 trace |
-| 13 | `cargo_agent_lc/agent.py` | 525 | 多 Agent 入口、结果渲染、审批续跑 |
-| 14 | `cargo_agent_lc/__init__.py` | 27 | 包导出 |
-| 15 | `cargo_agent_lc/auth.py` | 213 | 密码登录、签名 Session、角色和失败限流 |
-| 16 | `cargo_agent_lc/app.py` | 515 | FastAPI 认证路由、业务 API 和全局异常兜底 |
-| 17 | `static/index.html` | 833 | Web 聊天前端（单文件，零外部依赖） |
-| 18 | `static/login.html` | 238 | 密码登录页面（单文件，零外部依赖） |
-| 19 | `requirements.txt` | 11 | Python 依赖 |
-| 20 | `requirements-dev.txt` | 5 | 测试依赖 |
-| 21 | `.env.example` | 22 | 环境变量样例（DB_URL / LLM_* / 审计与快照） |
-| 22 | `.gitignore` | 5 | 忽略规则 |
-| 23 | `tests/test_auth.py` | 243 | 密码登录、Session、角色权限、CSRF 和限流 |
-| 24 | `tests/test_lc_flow.py` | 326 | 领域行为 + agent 图离线验证（假模型） |
-| 25 | `tests/test_optimizations.py` | 276 | 持久化、内存上限、并发安全、HTTP 层 |
-| 26 | `tests/test_direct_execution.py` | 57 | 模块直接运行与编码兼容 |
-| 27 | `tests/test_pg_store.py` | 131 | PostgreSQL 数据层（库不可达时自动跳过） |
-| 28 | `acceptance_test.py` | 379 | 业务、Agent 边界与在线服务验收 |
-| 29 | `README.md` | 264 | 项目说明与使用方式 |
-| 30 | `MULTI_AGENT_DESIGN.md` | 140 | 多 Agent 需求、权限与验收标准 |
-| | **合计** | **7,194** | 30 个文件 |
+| 12 | `cargo_agent_lc/knowledge.py` | 276 | 本地 RAG 文档切分、BM25 检索和来源引用 |
+| 13 | `cargo_agent_lc/multi_agent.py` | 706 | 多 Agent 注册、权限、提案、风控与 trace |
+| 14 | `cargo_agent_lc/agent.py` | 557 | 多 Agent 入口、结果渲染、审批续跑 |
+| 15 | `cargo_agent_lc/__init__.py` | 27 | 包导出 |
+| 16 | `cargo_agent_lc/auth.py` | 213 | 密码登录、签名 Session、角色和失败限流 |
+| 17 | `cargo_agent_lc/app.py` | 541 | FastAPI 认证路由、业务 API 和全局异常兜底 |
+| 18 | `static/index.html` | 835 | Web 聊天前端（单文件，零外部依赖） |
+| 19 | `static/login.html` | 238 | 密码登录页面（单文件，零外部依赖） |
+| 20 | `requirements.txt` | 11 | Python 依赖 |
+| 21 | `requirements-dev.txt` | 5 | 测试依赖 |
+| 22 | `.env.example` | 25 | 环境变量样例（DB_URL / LLM_* / 审计与快照） |
+| 23 | `.gitignore` | 17 | 忽略规则 |
+| 24 | `tests/test_auth.py` | 244 | 密码登录、Session、角色权限、CSRF 和限流 |
+| 25 | `tests/test_knowledge.py` | 132 | RAG 检索、知识 Agent 路由和 HTTP 权限 |
+| 26 | `tests/test_lc_flow.py` | 326 | 领域行为 + agent 图离线验证（假模型） |
+| 27 | `tests/test_optimizations.py` | 276 | 持久化、内存上限、并发安全、HTTP 层 |
+| 28 | `tests/test_direct_execution.py` | 58 | 模块直接运行与编码兼容 |
+| 29 | `tests/test_pg_store.py` | 131 | PostgreSQL 数据层（库不可达时自动跳过） |
+| 30 | `acceptance_test.py` | 385 | 业务、Agent 边界与在线服务验收 |
+| 31 | `knowledge/仓储操作规范.md` | 29 | 库存查询、入出调盘和 FEFO 规则 |
+| 32 | `knowledge/审批与安全规则.md` | 25 | 角色、审批、幂等和安全边界 |
+| 33 | `knowledge/系统使用说明.md` | 25 | 登录、业务操作和 trace 使用方式 |
+| 34 | `knowledge/常见问题.md` | 21 | 常见异常与规则问答 |
+| 35 | `README.md` | 287 | 项目说明与使用方式 |
+| 36 | `MULTI_AGENT_DESIGN.md` | 146 | 多 Agent 需求、权限与验收标准 |
+| | **合计** | **7,885** | 36 个文件 |
 
 
 ## 入口层
@@ -357,7 +372,7 @@ TRANSFER_BLOCKED_CATEGORIES: tuple[str, ...] = ()
 
 ### 04. `cargo_agent_lc/models.py`
 
-Intent / StockLine / ParsedIntent / RiskDecision 等　（168 行）
+Intent / StockLine / ParsedIntent / RiskDecision 等　（169 行）
 
 ````python
 """领域模型与基础类型。这一层不依赖任何外部库，也不依赖 Agent。"""
@@ -376,6 +391,7 @@ class Intent(str, Enum):
     TRANSFER = "transfer"
     STOCKTAKE = "stocktake"
     ALERT = "alert"
+    KNOWLEDGE = "knowledge"
     UNKNOWN = "unknown"
 
 
@@ -1718,7 +1734,7 @@ _6 个 LangChain 工具与唯一写入咽喉_
 
 ### 08. `cargo_agent_lc/tools.py`
 
-@tool 定义 + _guarded_write（幂等/闸门/回读）　（347 行）
+@tool 定义 + _guarded_write（幂等/闸门/回读）　（349 行）
 
 ````python
 """能力层：LangChain 工具定义。
@@ -1762,6 +1778,7 @@ WAREHOUSE_DESC = "WH-A / WH-B / WH-C"
 TOOL_BY_INTENT = {
     Intent.QUERY_STOCK: "query_stock",
     Intent.ALERT: "stock_alert",
+    Intent.KNOWLEDGE: "search_knowledge",
     Intent.TRANSFER: "create_transfer",
     Intent.OUTBOUND: "create_outbound",
     Intent.INBOUND: "create_inbound",
@@ -1778,6 +1795,7 @@ class ToolContext:
     operator: str = "system"
     session_id: str = "default"
     role: str = config.DEFAULT_ROLE
+    knowledge: Any = None
 
 
 # --------------------------------------------------------------------- 工具函数
@@ -2274,7 +2292,7 @@ class RiskGate:
 
 ### 10. `cargo_agent_lc/nlu.py`
 
-规则意图分类与槽位抽取（不调模型）　（144 行）
+规则意图分类与槽位抽取（不调模型）　（152 行）
 
 ````python
 """NLU：规则版意图分类 + 槽位抽取。
@@ -2300,6 +2318,10 @@ from .store import Store
 
 # 顺序即优先级：先匹配更具体的意图
 INTENT_RULES: list[tuple[Intent, tuple[str, ...]]] = [
+    (Intent.KNOWLEDGE, ("知识库", "制度", "规范", "流程", "怎么处理", "如何处理",
+                        "如何操作", "怎么操作", "审批规则", "权限规则", "操作说明",
+                        "常见问题", "是什么", "什么规则", "怎么审批",
+                        "哪些审批", "审批要求", "审批条件")),
     (Intent.ALERT, ("预警", "临期", "快过期", "要过期", "缺货", "低库存", "安全库存", "补货")),
     (Intent.TRANSFER, ("调拨", "调到", "移到", "调往", "转运", "调过去", "移库",
                        "调货", "挪货", "挪到")),
@@ -2325,6 +2347,7 @@ REQUIRED_SLOTS = {
     Intent.OUTBOUND: ("sku", "warehouse", "qty"),
     Intent.INBOUND: ("sku", "warehouse", "qty"),
     Intent.STOCKTAKE: ("warehouse",),
+    Intent.KNOWLEDGE: ("query",),
     Intent.UNKNOWN: (),
 }
 
@@ -2345,6 +2368,9 @@ DATE_WORDS = {"今天": 0, "明天": 1, "明早": 1, "明日": 1, "后天": 2, "
 
 def _extract(text: str, store: Store, intent: Intent) -> dict:
     slots: dict = {}
+    if intent is Intent.KNOWLEDGE:
+        slots["query"] = text
+        slots["top_k"] = 3
     m = QTY_RE.search(text)
     if m:
         slots["qty"] = int(m.group(1))
@@ -2547,9 +2573,292 @@ class SessionMemory:
         return None
 ````
 
-### 12. `cargo_agent_lc/multi_agent.py`
+### 12. `cargo_agent_lc/knowledge.py`
 
-多 Agent 注册、权限、提案、风控与 trace　（646 行）
+本地 RAG 文档切分、BM25 检索和来源引用　（276 行）
+
+````python
+"""轻量本地 RAG 知识库。
+
+知识文档会被解析、分块并建立 BM25 索引。查询返回带来源的检索片段，
+上层知识 Agent 使用这些片段生成可追溯的回答。
+"""
+from __future__ import annotations
+
+import math
+import re
+import threading
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+
+SUPPORTED_SUFFIXES = {".md", ".txt"}
+SYNONYMS = {
+    "调货": "调拨",
+    "移库": "调拨",
+    "转运": "调拨",
+    "出货": "出库",
+    "发货": "出库",
+    "进货": "入库",
+    "收货": "入库",
+    "安全线": "安全库存",
+    "审核": "审批",
+}
+
+
+@dataclass(frozen=True)
+class KnowledgeChunk:
+    chunk_id: str
+    title: str
+    source: str
+    section: str
+    text: str
+    terms: Counter
+
+
+class KnowledgeBase:
+    def __init__(self, directory: str | Path, *, chunk_size: int = 520,
+                 overlap: int = 80):
+        self.directory = Path(directory)
+        self.chunk_size = chunk_size
+        self.overlap = overlap
+        self._lock = threading.RLock()
+        self._chunks: list[KnowledgeChunk] = []
+        self._documents = 0
+        self._idf: dict[str, float] = {}
+        self._avgdl = 1.0
+        self.reload()
+
+    @property
+    def document_count(self) -> int:
+        with self._lock:
+            return self._documents
+
+    @property
+    def chunk_count(self) -> int:
+        with self._lock:
+            return len(self._chunks)
+
+    def status(self) -> dict:
+        with self._lock:
+            sources = sorted({
+                chunk.source for chunk in self._chunks
+            })
+            return {
+                "enabled": bool(self._chunks),
+                "directory": str(self.directory),
+                "documents": self._documents,
+                "chunks": len(self._chunks),
+                "sources": sources,
+                "retrieval": "local_bm25",
+            }
+
+    def reload(self) -> dict:
+        files = []
+        if self.directory.exists():
+            files = sorted(
+                path for path in self.directory.iterdir()
+                if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
+            )
+        chunks: list[KnowledgeChunk] = []
+        for path in files:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            chunks.extend(self._chunk_document(path, text))
+
+        with self._lock:
+            self._chunks = chunks
+            self._documents = len(files)
+            self._avgdl = (
+                sum(len(chunk.terms) for chunk in chunks) / len(chunks)
+                if chunks else 1.0
+            )
+            self._idf = self._build_idf(chunks)
+        return self.status()
+
+    def search(self, query: str, top_k: int = 3) -> list[dict]:
+        query = (query or "").strip()
+        if not query:
+            return []
+        query_terms = set(self._tokenize(query))
+        if not query_terms:
+            return []
+
+        with self._lock:
+            chunks = list(self._chunks)
+            idf = dict(self._idf)
+            avgdl = self._avgdl
+
+        scored: list[tuple[float, KnowledgeChunk]] = []
+        for chunk in chunks:
+            score = 0.0
+            length = max(1, len(chunk.terms))
+            for term in query_terms:
+                frequency = chunk.terms.get(term, 0)
+                if frequency <= 0:
+                    continue
+                inverse = idf.get(term, 0.0)
+                denominator = frequency + 1.5 * (
+                    1 - 0.75 + 0.75 * length / max(avgdl, 1)
+                )
+                score += inverse * frequency * 2.5 / denominator
+            if score:
+                title_terms = set(self._tokenize(chunk.title + " " + chunk.section))
+                score += 1.8 * len(query_terms & title_terms)
+                normalized_query = self._normalize(query)
+                if normalized_query and normalized_query in self._normalize(chunk.text):
+                    score += 3.0
+                coverage = len(query_terms & set(chunk.terms)) / len(query_terms)
+                score += coverage * 1.5
+                scored.append((score, chunk))
+
+        scored.sort(key=lambda item: (-item[0], item[1].chunk_id))
+        result = []
+        for score, chunk in scored[:max(1, min(int(top_k), 10))]:
+            result.append({
+                "chunk_id": chunk.chunk_id,
+                "title": chunk.title,
+                "section": chunk.section,
+                "source": chunk.source,
+                "score": round(score, 4),
+                "text": chunk.text.strip(),
+            })
+        return result
+
+    def retrieval_payload(self, query: str, top_k: int = 3) -> dict:
+        hits = self.search(query, top_k)
+        sources = []
+        for hit in hits:
+            if hit["source"] not in sources:
+                sources.append(hit["source"])
+        if hits:
+            answer = (
+                "根据知识库检索结果：\n\n"
+                + "\n\n".join(
+                    f"【{hit['title']} · {hit['section']}】\n{hit['text']}"
+                    for hit in hits[:2]
+                )
+            )
+            status = "done"
+            message = ""
+        else:
+            answer = "知识库中没有检索到足够相关的内容。"
+            status = "done"
+            message = answer
+        return {
+            "tool": "search_knowledge",
+            "intent": "knowledge",
+            "status": status,
+            "query": query,
+            "data": {
+                "answer": answer,
+                "results": hits,
+                "sources": sources,
+                "retrieval": "local_bm25",
+            },
+            "message": message,
+        }
+
+    def _chunk_document(self, path: Path, text: str) -> list[KnowledgeChunk]:
+        raw_sections = re.split(r"(?m)^(#{1,6})\s+(.+?)\s*$", text)
+        sections: list[tuple[str, str]] = []
+        document_title = path.stem
+        if raw_sections and raw_sections[0].strip():
+            sections.append(("概述", raw_sections[0].strip()))
+        for index in range(1, len(raw_sections), 3):
+            heading = raw_sections[index + 1].strip()
+            body = raw_sections[index + 2].strip()
+            if index == 1 and not sections:
+                document_title = heading
+            if body:
+                sections.append((heading, body))
+
+        chunks: list[KnowledgeChunk] = []
+        for section_name, body in sections:
+            paragraphs = [
+                paragraph.strip()
+                for paragraph in re.split(r"\n\s*\n|(?<=。)\s*\n", body)
+                if paragraph.strip()
+            ]
+            buffer = ""
+            for paragraph in paragraphs:
+                if len(buffer) + len(paragraph) + 2 <= self.chunk_size:
+                    buffer = f"{buffer}\n\n{paragraph}".strip()
+                    continue
+                if buffer:
+                    chunks.append(self._make_chunk(
+                        path, document_title, section_name, buffer, len(chunks)
+                    ))
+                while len(paragraph) > self.chunk_size:
+                    cut = max(
+                        paragraph.rfind("。", 0, self.chunk_size),
+                        paragraph.rfind("\n", 0, self.chunk_size),
+                        self.chunk_size,
+                    )
+                    piece = paragraph[:cut].strip()
+                    paragraph = paragraph[cut:].strip()
+                    if piece:
+                        chunks.append(self._make_chunk(
+                            path, document_title, section_name, piece, len(chunks)
+                        ))
+                buffer = paragraph
+            if buffer:
+                chunks.append(self._make_chunk(
+                    path, document_title, section_name, buffer, len(chunks)
+                ))
+        return chunks
+
+    def _make_chunk(self, path: Path, title: str, section: str,
+                    text: str, index: int) -> KnowledgeChunk:
+        return KnowledgeChunk(
+            chunk_id=f"{path.stem}:{section}:{index}",
+            title=title,
+            source=path.name,
+            section=section,
+            text=text,
+            terms=Counter(self._tokenize(f"{title} {section} {text}")),
+        )
+
+    @classmethod
+    def _build_idf(cls, chunks: Iterable[KnowledgeChunk]) -> dict[str, float]:
+        chunks = list(chunks)
+        document_frequency: dict[str, int] = defaultdict(int)
+        for chunk in chunks:
+            document_frequency.update({term: 1 for term in chunk.terms})
+        count = max(len(chunks), 1)
+        return {
+            term: math.log((count + 1) / (frequency + 1)) + 1
+            for term, frequency in document_frequency.items()
+        }
+
+    @staticmethod
+    def _normalize(text: str) -> str:
+        normalized = text.lower()
+        for source, target in SYNONYMS.items():
+            normalized = normalized.replace(source, target)
+        return re.sub(r"\s+", "", normalized)
+
+    @classmethod
+    def _tokenize(cls, text: str) -> list[str]:
+        normalized = cls._normalize(text)
+        tokens: list[str] = []
+        for part in re.findall(r"[a-z0-9][a-z0-9_-]*|[\u4e00-\u9fff]+", normalized):
+            if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", part):
+                if len(part) > 1:
+                    tokens.append(part)
+                continue
+            if len(part) == 1:
+                tokens.append(part)
+            else:
+                tokens.extend(part[index:index + 2]
+                              for index in range(len(part) - 1))
+        return [token for token in tokens if token.strip()]
+````
+
+### 13. `cargo_agent_lc/multi_agent.py`
+
+多 Agent 注册、权限、提案、风控与 trace　（706 行）
 
 ````python
 """多 Agent 编排与边界控制。
@@ -2587,6 +2896,7 @@ if __package__ in (None, ""):
 
 from . import config
 from .audit import AuditLog
+from .knowledge import KnowledgeBase
 from .memory import Session, SessionMemory
 from .models import Decision, Intent, ParsedIntent, RiskDecision
 from .risk import RiskGate
@@ -2622,6 +2932,12 @@ AGENT_REGISTRY: dict[str, dict[str, Any]] = {
     "inventory_query_agent": {
         "role": "查询库存批次、效期、临期和低库存风险",
         "allowed_tools": ["query_stock", "stock_alert"],
+        "can_write": False,
+        "can_approve": False,
+    },
+    "knowledge_agent": {
+        "role": "检索本地仓储制度、流程、审批规则和操作说明，并返回文档来源",
+        "allowed_tools": ["search_knowledge"],
         "can_write": False,
         "can_approve": False,
     },
@@ -2663,6 +2979,7 @@ WRITE_ROUTES = {
     Intent.INBOUND: "warehouse_operations_agent",
     Intent.STOCKTAKE: "inventory_control_agent",
 }
+KNOWLEDGE_ROUTE = {Intent.KNOWLEDGE: "knowledge_agent"}
 
 
 @dataclass(frozen=True)
@@ -2736,6 +3053,17 @@ class InventoryQueryAgent:
         if intent not in self.allowed_intents:
             raise PermissionError(f"{self.name} 不允许处理 {intent.value}")
         return invoke(ctx, intent, slots)
+
+
+class InventoryKnowledgeAgent:
+    name = "knowledge_agent"
+
+    def execute(self, query: str, top_k: int, ctx: ToolContext,
+                invoke: ToolInvoker) -> dict:
+        return invoke(ctx, Intent.KNOWLEDGE, {
+            "query": query,
+            "top_k": max(1, min(int(top_k), 8)),
+        })
 
 
 class _ProposalAgent:
@@ -2858,11 +3186,12 @@ class ExecutionService:
 
 class MultiAgentOrchestrator:
     def __init__(self, store: Store, gate: RiskGate, memory: SessionMemory,
-                 audit: AuditLog):
+                 audit: AuditLog, knowledge: KnowledgeBase):
         self.store = store
         self.memory = memory
         self.audit = audit
         self.query_agent = InventoryQueryAgent()
+        self.knowledge_agent = InventoryKnowledgeAgent()
         self.warehouse_agent = WarehouseOperationsAgent()
         self.inventory_agent = InventoryControlAgent()
         self.risk_agent = RiskControlAgent(store, gate, audit)
@@ -2895,6 +3224,24 @@ class MultiAgentOrchestrator:
                       from_agent="orchestrator_agent")
             return MultiAgentOutcome(payload, "multi_rule", trace.events,
                                      ["orchestrator_agent", agent])
+
+        if parsed.intent is Intent.KNOWLEDGE:
+            trace.add("knowledge_agent", "handoff", "ok",
+                      from_agent="orchestrator_agent", detail="search_knowledge")
+            payload = self.knowledge_agent.execute(
+                str(parsed.slots.get("query") or text),
+                int(parsed.slots.get("top_k", 3)),
+                ctx,
+                invoke,
+            )
+            trace.add("knowledge_agent", "retrieval_completed",
+                      payload.get("status", "error"),
+                      from_agent="orchestrator_agent",
+                      detail=f"sources={','.join(payload.get('data', {}).get('sources', []))}")
+            return MultiAgentOutcome(
+                payload, "multi_rule", trace.events,
+                ["orchestrator_agent", "knowledge_agent"],
+            )
 
         if parsed.intent is Intent.STOCKTAKE and parsed.slots.get("counted_qty") is None:
             trace.add("inventory_control_agent", "handoff", "ok",
@@ -3010,6 +3357,13 @@ class MultiAgentOrchestrator:
             trace.add(agent, "handoff", "ok", from_agent="orchestrator_agent")
             return MultiAgentOutcome(payload, "multi_model", trace.events,
                                      ["orchestrator_agent", agent])
+        if intent is Intent.KNOWLEDGE:
+            trace.add("knowledge_agent", "handoff", "ok",
+                      from_agent="orchestrator_agent", detail="search_knowledge")
+            return MultiAgentOutcome(
+                payload, "multi_model", trace.events,
+                ["orchestrator_agent", "knowledge_agent"],
+            )
         return MultiAgentOutcome(payload, "multi_model", trace.events,
                                  ["orchestrator_agent"])
 
@@ -3076,6 +3430,21 @@ def _resolve_sku(store: Store, value: Any) -> str | None:
 def build_resolution_tools(ctx: ToolContext):
     """模型只能读取库存或生成写提案，不能直接执行写操作。"""
     store = ctx.store
+
+    class KnowledgeSearchInput(BaseModel):
+        query: str = Field(min_length=1, max_length=500,
+                           description="要查询的制度、流程、规则或操作问题")
+        top_k: int = Field(default=3, ge=1, le=8,
+                           description="返回的知识片段数量")
+
+    @tool("search_knowledge",
+          description="检索本地仓储制度、操作流程、审批规则和使用说明，返回带来源的知识片段。只读操作。",
+          args_schema=KnowledgeSearchInput)
+    def search_knowledge(query: str, top_k: int = 3) -> str:
+        if ctx.knowledge is None:
+            return _json({"tool": "search_knowledge", "intent": Intent.KNOWLEDGE.value,
+                          "status": "error", "message": "知识库未配置"})
+        return _json(ctx.knowledge.retrieval_payload(query, top_k))
 
     @tool("create_transfer",
           description="生成跨仓调拨提案，不执行库存变更。传入商品、调出仓、调入仓和数量。",
@@ -3195,14 +3564,14 @@ def build_resolution_tools(ctx: ToolContext):
                                "window_days": int(days)}})
 
     return [
-        query_stock, stock_alert, propose_transfer, propose_outbound,
+        query_stock, stock_alert, search_knowledge, propose_transfer, propose_outbound,
         propose_inbound, propose_stocktake,
     ]
 ````
 
-### 13. `cargo_agent_lc/agent.py`
+### 14. `cargo_agent_lc/agent.py`
 
-多 Agent 入口、结果渲染、审批续跑　（525 行）
+多 Agent 入口、结果渲染、审批续跑　（557 行）
 
 ````python
 """编排层：LangChain agent 图 + 确定性快路径的双路径设计。
@@ -3220,6 +3589,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 from langchain.agents import create_agent
 from langchain_core.messages import BaseMessage, ToolMessage
@@ -3236,6 +3606,7 @@ if __package__ in (None, ""):
 from . import config, nlu
 from .audit import AuditLog
 from .llm_factory import build_chat_model
+from .knowledge import KnowledgeBase
 from .memory import Session, SessionMemory
 from .models import Intent, ParsedIntent
 from .multi_agent import MultiAgentOrchestrator, build_resolution_tools
@@ -3266,9 +3637,10 @@ SYSTEM_PROMPT = """你是仓库货物管理系统的意图解析 Agent，负责�
 3. 写操作工具只生成操作提案，不会修改库存，禁止声称已经完成操作。
 4. 一次只调用一个工具，拿到结果即停止，不要连环调用或自行重试。
 5. 仓库编码固定为 WH-A / WH-B / WH-C；商品传 SKU 编码或名称均可。
-6. 查询使用 query_stock 或 stock_alert；写操作用 create_transfer / create_outbound / create_inbound / run_stocktake。
-7. 当意图和参数已经明确时，必须立即调用对应工具，不能只返回说明或帮助文本。
-8. 调拨/挪货/移库使用 create_transfer；发货/领用使用 create_outbound；收货/到货使用 create_inbound。"""
+6. 查询使用 query_stock 或 stock_alert；制度、流程、规则和操作说明使用 search_knowledge。
+7. 写操作用 create_transfer / create_outbound / create_inbound / run_stocktake。
+8. 当意图和参数已经明确时，必须立即调用对应工具，不能只返回说明或帮助文本。
+9. 调拨/挪货/移库使用 create_transfer；发货/领用使用 create_outbound；收货/到货使用 create_inbound。"""
 
 TOOL_PARAMS = {
     Intent.QUERY_STOCK: ("sku", "warehouse"),
@@ -3277,6 +3649,7 @@ TOOL_PARAMS = {
     Intent.OUTBOUND: ("sku", "warehouse", "qty", "batch"),
     Intent.INBOUND: ("sku", "warehouse", "qty", "batch", "exp_days"),
     Intent.STOCKTAKE: ("warehouse", "sku", "counted_qty"),
+    Intent.KNOWLEDGE: ("query", "top_k"),
 }
 
 
@@ -3298,7 +3671,8 @@ def _text_of(message: BaseMessage) -> str:
 class CargoAgentLC:
     def __init__(self, store: Store | None = None, model=_MODEL_UNSET,
                  audit_path: str | None = "data/audit.jsonl",
-                 snapshot_path: str | None = None):
+                 snapshot_path: str | None = None,
+                 knowledge: KnowledgeBase | None = None):
         self.store = store or Store(snapshot_path=snapshot_path)
         # 调用方显式传 model=None 表示禁用模型；省略参数才自动读取 .env 配置。
         self.model = build_chat_model() if model is _MODEL_UNSET else model
@@ -3306,8 +3680,12 @@ class CargoAgentLC:
         self.memory = SessionMemory()
         self.store.attach_memory(self.memory)  # 会话历史随快照持久化
         self.audit = AuditLog(audit_path)
+        knowledge_path = os.getenv("KNOWLEDGE_PATH")
+        self.knowledge = knowledge or KnowledgeBase(
+            knowledge_path or Path(__file__).resolve().parent.parent / "knowledge"
+        )
         self.multi_agent = MultiAgentOrchestrator(
-            self.store, self.gate, self.memory, self.audit
+            self.store, self.gate, self.memory, self.audit, self.knowledge
         )
 
     @property
@@ -3465,9 +3843,14 @@ class CargoAgentLC:
     def _ctx(self, session: Session, operator: str, role: str) -> ToolContext:
         return ToolContext(store=self.store, gate=self.gate, memory=self.memory,
                            audit=self.audit, operator=operator,
-                           session_id=session.session_id, role=role)
+                           session_id=session.session_id, role=role,
+                           knowledge=self.knowledge)
 
     def _invoke(self, ctx: ToolContext, intent: Intent, slots: dict) -> dict:
+        if intent is Intent.KNOWLEDGE:
+            return self.knowledge.retrieval_payload(
+                str(slots.get("query", "")), int(slots.get("top_k", 3))
+            )
         tool_name = TOOL_BY_INTENT[intent]
         lc_tool = next(t for t in build_tools(ctx) if t.name == tool_name)
         params = {k: slots[k] for k in TOOL_PARAMS.get(intent, ()) if slots.get(k) is not None}
@@ -3503,6 +3886,8 @@ class CargoAgentLC:
             body = self._fmt_stock(data)
         elif intent == Intent.ALERT.value:
             body = self._fmt_alert(data)
+        elif intent == Intent.KNOWLEDGE.value:
+            body = self._fmt_knowledge(data)
         elif intent == Intent.TRANSFER.value:
             body = self._fmt_transfer(payload, data)
         elif intent == Intent.OUTBOUND.value:
@@ -3517,6 +3902,22 @@ class CargoAgentLC:
         if warnings:
             body += "\n\n提示：\n" + "\n".join(f"  · {w}" for w in warnings)
         return body
+
+    @staticmethod
+    def _fmt_knowledge(data: dict) -> str:
+        results = data.get("results") or []
+        if not results:
+            return data.get("answer") or "知识库中没有检索到足够相关的内容。"
+        lines = ["知识库检索结果", ""]
+        for index, hit in enumerate(results[:3], 1):
+            lines.append(f"{index}. {hit['title']} · {hit['section']}")
+            lines.append(hit["text"].strip())
+            if index < min(3, len(results)):
+                lines.append("")
+        sources = data.get("sources") or []
+        if sources:
+            lines.extend(("", "来源：" + "、".join(sources)))
+        return "\n".join(lines)
 
     def _fmt_stock(self, data: dict) -> str:
         rows = data.get("rows") or []
@@ -3737,7 +4138,7 @@ if __name__ == "__main__":
 
 _HTTP 协议转换与 Web 前端_
 
-### 14. `cargo_agent_lc/__init__.py`
+### 15. `cargo_agent_lc/__init__.py`
 
 包导出　（27 行）
 
@@ -3771,7 +4172,7 @@ __all__ = [
 __version__ = "0.5.0"
 ````
 
-### 15. `cargo_agent_lc/auth.py`
+### 16. `cargo_agent_lc/auth.py`
 
 密码登录、签名 Session、角色和失败限流　（213 行）
 
@@ -3991,9 +4392,9 @@ class AuthManager:
         return base64.urlsafe_b64decode(value + padding)
 ````
 
-### 16. `cargo_agent_lc/app.py`
+### 17. `cargo_agent_lc/app.py`
 
-FastAPI 认证路由、业务 API 和全局异常兜底　（515 行）
+FastAPI 认证路由、业务 API 和全局异常兜底　（541 行）
 
 ````python
 """FastAPI 服务入口：密码登录、HttpOnly Session、API 与 Web 工作台。"""
@@ -4297,12 +4698,15 @@ def index(request: Request):
 @app.get("/health")
 def health() -> dict:
     a = get_agent()
+    knowledge = a.knowledge.status()
     return {
         "ok": True,
         "model": a.llm_name,
         "sku_count": len(a.store.catalog),
         "architecture": "multi_agent",
         "agent_count": len(a.multi_agent.agent_catalog()),
+        "knowledge_documents": knowledge["documents"],
+        "knowledge_chunks": knowledge["chunks"],
     }
 
 
@@ -4325,6 +4729,29 @@ def openapi_schema(_: Identity = Depends(require_identity)) -> dict:
 def agents(_: Identity = Depends(require_identity)) -> dict:
     catalog = get_agent().multi_agent.agent_catalog()
     return {"count": len(catalog), "agents": catalog}
+
+
+@app.get("/knowledge/status")
+def knowledge_status(_: Identity = Depends(require_identity)) -> dict:
+    return get_agent().knowledge.status()
+
+
+@app.get("/knowledge/search")
+def knowledge_search(
+        q: str = Query(min_length=1, max_length=500),
+        top_k: int = Query(3, ge=1, le=8),
+        _: Identity = Depends(require_identity),
+) -> dict:
+    return get_agent().knowledge.retrieval_payload(q, top_k)
+
+
+@app.post("/knowledge/reload")
+def knowledge_reload(
+        request: Request,
+        _: Identity = Depends(require_supervisor),
+) -> dict:
+    validate_origin(request)
+    return get_agent().knowledge.reload()
 
 
 @app.post("/chat")
@@ -4513,9 +4940,9 @@ if __name__ == "__main__":
     print("    uvicorn cargo_agent_lc.app:app --reload")
 ````
 
-### 17. `static/index.html`
+### 18. `static/index.html`
 
-Web 聊天前端（单文件，零外部依赖）　（833 行）
+Web 聊天前端（单文件，零外部依赖）　（835 行）
 
 ````html
 <!DOCTYPE html>
@@ -4813,6 +5240,7 @@ Web 聊天前端（单文件，零外部依赖）　（833 行）
       <button class="chip" data-fill="入库100箱洗衣液到C仓">快速入库</button>
       <button class="chip" data-fill="盘点A仓，牛奶实盘800箱">按实盘盘点</button>
       <button class="chip" data-fill="查临期预警">临期预警</button>
+      <button class="chip" data-fill="库存不足怎么处理">知识库问答</button>
       <button class="chip" data-fill="从A仓出库600箱牛奶">触发审批</button>
     </div>
     <div class="composer">
@@ -5254,7 +5682,8 @@ async function loadHealth() {
   try {
     const data = await api("/health");
     $("model-badge").textContent =
-      `多 Agent ${data.agent_count} · 模型：${data.model} · 商品 ${data.sku_count} 种`;
+      `多 Agent ${data.agent_count} · 知识库 ${data.knowledge_documents} 篇 · ` +
+      `模型：${data.model} · 商品 ${data.sku_count} 种`;
     $("connection-dot").classList.add("online");
   } catch {
     $("model-badge").textContent = "服务未连接";
@@ -5353,7 +5782,7 @@ initialize();
 </html>
 ````
 
-### 18. `static/login.html`
+### 19. `static/login.html`
 
 密码登录页面（单文件，零外部依赖）　（238 行）
 
@@ -5603,7 +6032,7 @@ window.addEventListener("load", () => password.focus());
 
 _依赖、环境变量样例、忽略规则_
 
-### 19. `requirements.txt`
+### 20. `requirements.txt`
 
 Python 依赖　（11 行）
 
@@ -5621,7 +6050,7 @@ fastapi>=0.110
 uvicorn[standard]>=0.27
 ````
 
-### 20. `requirements-dev.txt`
+### 21. `requirements-dev.txt`
 
 测试依赖　（5 行）
 
@@ -5633,9 +6062,9 @@ pytest>=8.0
 httpx>=0.27
 ````
 
-### 21. `.env.example`
+### 22. `.env.example`
 
-环境变量样例（DB_URL / LLM_* / 审计与快照）　（22 行）
+环境变量样例（DB_URL / LLM_* / 审计与快照）　（25 行）
 
 ````ini
 # 数据层三选一（项目会自动加载根目录 .env）：
@@ -5659,18 +6088,33 @@ SESSION_SECRET=请设置至少32位随机字符串
 # 生产环境可设为 production，强制 Session Cookie 使用 Secure
 APP_ENV=development
 
+# 可选：本地 RAG 知识库目录，默认使用项目根目录 knowledge/
+KNOWLEDGE_PATH=knowledge
+
 AUDIT_PATH=data/audit.jsonl
 ````
 
-### 22. `.gitignore`
+### 23. `.gitignore`
 
-忽略规则　（5 行）
+忽略规则　（17 行）
 
 ````text
 __pycache__/
 *.py[cod]
 .venv/
 .env
+.env.local
+.env.*
+!.env.example
+.idea/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+*.bundle
+data/*.jsonl
+data/snapshot*.json
+work/
 data/*.jsonl
 ````
 
@@ -5679,9 +6123,9 @@ data/*.jsonl
 
 _领域、Agent 边界、持久化、并发、HTTP 与 PostgreSQL_
 
-### 23. `tests/test_auth.py`
+### 24. `tests/test_auth.py`
 
-密码登录、Session、角色权限、CSRF 和限流　（243 行）
+密码登录、Session、角色权限、CSRF 和限流　（244 行）
 
 ````python
 """密码登录、Session、权限和 CSRF 回归测试。"""
@@ -5734,7 +6178,8 @@ class TestAuthentication(unittest.TestCase):
 
     def test_all_business_endpoints_require_login(self) -> None:
         get_paths = ["/history", "/stock", "/dashboard", "/tickets",
-                     "/tools", "/agents", "/audit"]
+                     "/tools", "/agents", "/audit", "/knowledge/status",
+                     "/knowledge/search?q=FEFO"]
         for path in get_paths:
             with self.subTest(path=path):
                 response = self.client.get(path)
@@ -5929,7 +6374,146 @@ if __name__ == "__main__":
     unittest.main(verbosity=2)
 ````
 
-### 24. `tests/test_lc_flow.py`
+### 25. `tests/test_knowledge.py`
+
+RAG 检索、知识 Agent 路由和 HTTP 权限　（132 行）
+
+````python
+"""本地 RAG 知识库检索、Agent 路由和 HTTP 权限测试。"""
+from __future__ import annotations
+
+import os
+import unittest
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from cargo_agent_lc import CargoAgentLC, Store
+from cargo_agent_lc.app import app
+from cargo_agent_lc.knowledge import KnowledgeBase
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ORIGIN_HEADERS = {"Origin": "http://testserver"}
+EMPLOYEE_PASSWORD = os.environ["EMPLOYEE_PASSWORD"]
+SUPERVISOR_PASSWORD = os.environ["SUPERVISOR_PASSWORD"]
+
+
+class TestKnowledgeRetrieval(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.knowledge = KnowledgeBase(ROOT / "knowledge")
+
+    def test_knowledge_documents_are_indexed(self) -> None:
+        status = self.knowledge.status()
+        self.assertGreaterEqual(status["documents"], 4)
+        self.assertGreaterEqual(status["chunks"], 10)
+        self.assertIn("审批与安全规则.md", status["sources"])
+
+    def test_chinese_question_returns_cited_chunks(self) -> None:
+        hits = self.knowledge.search("库存不足怎么处理", top_k=3)
+        self.assertTrue(hits)
+        self.assertTrue(any("库存不足" in hit["text"] for hit in hits))
+        self.assertTrue(all(hit["source"].endswith(".md") for hit in hits))
+
+    def test_fefo_question_retrieves_rule(self) -> None:
+        hits = self.knowledge.search("FEFO 是什么规则", top_k=3)
+        self.assertTrue(hits)
+        self.assertTrue(any("FEFO" in hit["text"] or "先到期先出" in hit["text"]
+                            for hit in hits))
+
+    def test_unknown_question_does_not_invent_answer(self) -> None:
+        payload = self.knowledge.retrieval_payload(
+            "量子传送机的维修步骤", top_k=3
+        )
+        self.assertEqual(payload["data"]["results"], [])
+        self.assertIn("没有检索到", payload["data"]["answer"])
+
+
+class TestKnowledgeAgent(unittest.TestCase):
+    def test_knowledge_query_uses_knowledge_agent(self) -> None:
+        agent = CargoAgentLC(store=Store(), model=None, audit_path=None)
+        result = agent.handle("库存不足怎么处理", "knowledge")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["intent"], "knowledge")
+        self.assertEqual(result["path"], "multi_rule")
+        self.assertEqual(result["agents"], [
+            "orchestrator_agent", "knowledge_agent",
+        ])
+        self.assertIn("库存不足", result["reply"])
+        self.assertIn("来源：", result["reply"])
+
+    def test_fefo_question_is_classified_as_knowledge(self) -> None:
+        agent = CargoAgentLC(store=Store(), model=None, audit_path=None)
+        result = agent.handle("FEFO是什么规则", "knowledge-fefo")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["intent"], "knowledge")
+        self.assertIn("先到期先出", result["reply"])
+
+    def test_approval_question_does_not_enter_transfer_flow(self) -> None:
+        agent = CargoAgentLC(store=Store(), model=None, audit_path=None)
+        before = agent.store.snapshot()
+        result = agent.handle("调拨需要哪些审批", "knowledge-approval")
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["intent"], "knowledge")
+        self.assertIn("审批", result["reply"])
+        self.assertEqual(agent.store.snapshot(), before)
+
+
+class TestKnowledgeHttp(unittest.TestCase):
+    def setUp(self) -> None:
+        self.context = TestClient(app)
+        self.client = self.context.__enter__()
+        app.state.auth.rate_limiter.clear("testclient")
+
+    def tearDown(self) -> None:
+        self.context.__exit__(None, None, None)
+
+    def _login(self, password: str) -> None:
+        response = self.client.post(
+            "/auth/login", json={"password": password}, headers=ORIGIN_HEADERS
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_knowledge_api_requires_login(self) -> None:
+        self.assertEqual(
+            self.client.get("/knowledge/status").status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.get("/knowledge/search?q=FEFO").status_code,
+            401,
+        )
+
+    def test_employee_can_search_but_cannot_reload(self) -> None:
+        self._login(EMPLOYEE_PASSWORD)
+        status = self.client.get("/knowledge/status")
+        self.assertEqual(status.status_code, 200)
+        self.assertGreaterEqual(status.json()["documents"], 4)
+        search = self.client.get("/knowledge/search?q=FEFO&top_k=2")
+        self.assertEqual(search.status_code, 200)
+        self.assertTrue(search.json()["data"]["results"])
+        self.assertEqual(
+            self.client.post(
+                "/knowledge/reload", headers=ORIGIN_HEADERS
+            ).status_code,
+            403,
+        )
+
+    def test_supervisor_can_reload(self) -> None:
+        self._login(SUPERVISOR_PASSWORD)
+        response = self.client.post(
+            "/knowledge/reload", headers=ORIGIN_HEADERS
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertGreaterEqual(response.json()["chunks"], 10)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+````
+
+### 26. `tests/test_lc_flow.py`
 
 领域行为 + agent 图离线验证（假模型）　（326 行）
 
@@ -6262,7 +6846,7 @@ if __name__ == "__main__":
     unittest.main(verbosity=2)
 ````
 
-### 25. `tests/test_optimizations.py`
+### 27. `tests/test_optimizations.py`
 
 持久化、内存上限、并发安全、HTTP 层　（276 行）
 
@@ -6545,9 +7129,9 @@ if __name__ == "__main__":
     unittest.main()
 ````
 
-### 26. `tests/test_direct_execution.py`
+### 28. `tests/test_direct_execution.py`
 
-模块直接运行与编码兼容　（57 行）
+模块直接运行与编码兼容　（58 行）
 
 ````python
 """直接运行单个模块（在 IDE 里 Run 这个 .py）的回归测试。
@@ -6570,7 +7154,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "cargo_agent_lc"
 MODULES = ["__init__.py", "agent.py", "app.py", "audit.py", "config.py", "console.py",
-           "auth.py", "llm_factory.py", "memory.py", "models.py", "multi_agent.py", "nlu.py",
+           "auth.py", "knowledge.py", "llm_factory.py", "memory.py", "models.py",
+           "multi_agent.py", "nlu.py",
            "pg_store.py", "risk.py", "store.py", "tools.py"]
 
 
@@ -6609,7 +7194,7 @@ def test_agent_module_runs_selfcheck() -> None:
     assert "完整 6 场景演示" in out
 ````
 
-### 27. `tests/test_pg_store.py`
+### 29. `tests/test_pg_store.py`
 
 PostgreSQL 数据层（库不可达时自动跳过）　（131 行）
 
@@ -6752,9 +7337,9 @@ if __name__ == "__main__":
 
 _独立运行的项目验收测试器_
 
-### 28. `acceptance_test.py`
+### 30. `acceptance_test.py`
 
-业务、Agent 边界与在线服务验收　（379 行）
+业务、Agent 边界与在线服务验收　（385 行）
 
 ````python
 """货物管理 Agent 项目验收测试器。
@@ -6968,6 +7553,7 @@ class AcceptanceTester:
     def check_multi_agent_controls(self) -> str:
         agent = fresh_agent()
         query = agent.handle("查一下A仓的牛奶还有多少", "accept-agents-query")
+        knowledge = agent.handle("库存不足怎么处理", "accept-knowledge")
         write = agent.handle("从A仓调5箱牛奶到B仓", "accept-agents-write")
         require(query["agents"] == ["orchestrator_agent", "inventory_query_agent"],
                 "查询 Agent 分派不正确")
@@ -6980,7 +7566,10 @@ class AcceptanceTester:
                 "提案 Agent 不应拥有写权限")
         require(catalog["execution_service"]["can_write"],
                 "执行服务缺少写权限")
-        return "查询、提案、风控、执行权限隔离正确"
+        require(knowledge["intent"] == "knowledge" and
+                knowledge["agents"] == ["orchestrator_agent", "knowledge_agent"],
+                "知识库问答路由不正确")
+        return "查询、知识、提案、风控、执行权限隔离正确"
 
     # ------------------------------------------------------------------ HTTP 测试
     def _json_request(self, path: str, *, method: str = "GET",
@@ -7014,12 +7603,14 @@ class AcceptanceTester:
         require(me.get("role") == "warehouse_keeper", "/auth/me 角色不正确")
         agents = self._json_request("/agents")
         dashboard = self._json_request("/dashboard")
+        knowledge = self._json_request("/knowledge/status")
         require(health.get("ok") is True, "健康检查未返回 ok")
         require(health.get("architecture") == "multi_agent",
                 "在线服务不是多 Agent 架构")
         require(agents.get("count", 0) >= 6, "/agents 没有返回完整 Agent 注册表")
         require(dashboard.get("summary", {}).get("sku_count", 0) > 0,
                 "工作台没有 SKU 数据")
+        require(knowledge.get("documents", 0) >= 4, "知识库文档未加载")
         session_id = f"acceptance-{uuid.uuid4().hex[:10]}"
         chat = self._json_request("/chat", method="POST", body={
             "text": "查一下A仓的牛奶还有多少",
@@ -7139,13 +7730,146 @@ if __name__ == "__main__":
 ````
 
 
+## 知识库
+
+_本地 RAG 文档语料_
+
+### 31. `knowledge/仓储操作规范.md`
+
+库存查询、入出调盘和 FEFO 规则　（29 行）
+
+````markdown
+# 仓储操作规范
+
+## 适用范围
+
+本规范适用于库存查询、入库、出库、跨仓调拨、盘点和临期预警。所有库存数字以系统数据层返回结果为准，不使用模型推测的数字。
+
+## 入库规则
+
+入库必须提供商品、目标仓库和数量。系统自动生成批次时，默认保质期为 180 天。入库成功后生成入库单和库存流水，并回读目标仓库存。
+
+## 出库规则
+
+出库必须提供商品、仓库和数量。库存不足、数量非法或商品无法识别时，系统在写入前直接阻断。出库批次按 FEFO 选择，即先到期先出。
+
+## 调拨规则
+
+调拨必须提供商品、调出仓、调入仓和数量。调出仓和调入仓不能相同。库存不足时禁止执行。调拨过程中，调出仓扣减、调入仓增加，并验证批次分配合计等于调拨数量。
+
+## FEFO 批次规则
+
+FEFO 表示 First Expired, First Out。系统优先处理最早到期的库存批次。指定批次时只允许从该批次分配；未指定批次时按到期日、批次号排序。
+
+## 盘点规则
+
+盘点只提供仓库时返回账面清单，不修改库存。提供商品和实盘数量后才生成盘盈亏调整。盘亏按 FEFO 跨批次分摊，任何批次库存不得变为负数。
+
+## 异常处理
+
+无效 SKU、非法仓库、零数量、负数、同仓调拨和库存不足均属于硬阻断。被阻断的请求不会进入执行服务，不会产生库存、单据或流水副作用。
+````
+
+### 32. `knowledge/审批与安全规则.md`
+
+角色、审批、幂等和安全边界　（25 行）
+
+````markdown
+# 审批与安全规则
+
+## 角色权限
+
+员工角色为 warehouse_keeper，可以执行普通业务操作，但没有审批权限。主管角色为 supervisor，可以审批和驳回工单。浏览器没有管理员登录入口。
+
+## 超配额审批
+
+单笔操作超过员工数量配额或货值阈值时，系统返回 need_approval 并创建审批工单。创建工单时不会修改库存，也不会提前生成执行结果。
+
+## 审批复核
+
+主管审批时，系统重新检查商品、数量、仓库和库存。创建工单时库存充足但审批时库存不足的，审批会被拒绝，工单状态变为 rejected。
+
+## 模型安全边界
+
+模型只能生成只读查询结果或 ActionProposal。模型不能直接调用库存写入方法，不能修改风险结论，也不能决定审批是否通过。
+
+## 幂等规则
+
+同一会话内，相同动作在 300 秒内重复提交会返回 replayed。幂等指纹包含商品、数量、来源仓、目标仓、批次、实盘数量和保质期。不同实盘数量或不同保质期不会被误判为同一动作。
+
+## 同源请求
+
+登录后的写请求必须来自同源 Origin。Session Cookie 使用 HttpOnly 和 SameSite=Lax。会话失效后，业务 API 返回 401，页面跳转登录页。
+````
+
+### 33. `knowledge/系统使用说明.md`
+
+登录、业务操作和 trace 使用方式　（25 行）
+
+````markdown
+# 系统使用说明
+
+## 登录方式
+
+打开 /login，只输入密码。员工密码登录后显示“员工”，主管密码登录后显示“主管”。页面不提供角色下拉框，也不能手工选择管理员身份。
+
+## 库存查询
+
+可以直接询问某个仓库、商品或批次的库存，例如“查一下 A 仓的牛奶还有多少”。库存查询只读，不会触发风险审批。
+
+## 调拨操作
+
+标准表达为“从 A 仓调 20 箱牛奶到 B 仓”。系统会生成调拨提案，经过风控检查后执行。超过权限时生成审批工单。
+
+## 盘点操作
+
+输入“盘点 A 仓”只返回账面库存。输入“盘点 A 仓，牛奶实盘 800 箱”会生成盘点调整，并经过风险和审批检查。
+
+## 会话与追踪
+
+每次请求返回 trace_id、agents 和 trace。可以在前端看到“主管 → 仓储 → 风控 → 执行”等 Agent 链路。注销登录会删除 Session Cookie，之后访问业务 API 返回 401。
+
+## 健康检查
+
+/health 是匿名健康检查，返回模型名称、库存 SKU 数量和 Agent 数量。其他业务接口和 API 文档需要登录。
+````
+
+### 34. `knowledge/常见问题.md`
+
+常见异常与规则问答　（21 行）
+
+````markdown
+# 常见问题
+
+## 库存不足怎么办
+
+库存不足时出库或调拨会在风险控制阶段被阻断，库存不会发生变动。可以降低操作数量，或改用库存充足的仓库。
+
+## 为什么需要主管审批
+
+当数量或货值超过员工权限时，系统不允许直接执行，而是创建待审批工单。主管审批前库存不会变化。
+
+## 为什么重复提交没有再次扣减
+
+系统在 300 秒幂等窗口内识别相同操作。命中幂等缓存时返回 replayed，原单据不会再次执行。
+
+## 为什么模型不能直接改库存
+
+模型只看到只读工具和提案工具。真正的库存写入由唯一执行服务完成，并再次经过风险检查和回读校验。
+
+## 知识库没有答案怎么办
+
+系统只回答检索到的文档内容，并返回来源文件。若没有足够相关资料，会明确提示知识库中未检索到内容，不编造政策。
+````
+
+
 ## 附录：项目说明
 
 _README 全文（安装、接口、上线 checklist）_
 
-### 29. `README.md`
+### 35. `README.md`
 
-项目说明与使用方式　（264 行）
+项目说明与使用方式　（287 行）
 
 ````markdown
 # 货物管理 Agent · 多 Agent 版
@@ -7209,6 +7933,7 @@ DB_URL=postgresql://cargo:cargo123@localhost:5432/cargo python run_server.py
 用户输入
   → Orchestrator Agent（意图、补槽、分派）
       ├─ InventoryQueryAgent        只读查询 / 风险扫描
+      ├─ KnowledgeAgent             制度、流程和操作说明检索
       ├─ WarehouseOperationsAgent   只生成入出调提案
       ├─ InventoryControlAgent      账面清单 / 盘点提案
       ├─ RiskControlAgent           确定性风控、审批建单、审批复核
@@ -7221,6 +7946,24 @@ DB_URL=postgresql://cargo:cargo123@localhost:5432/cargo python run_server.py
 
 每次请求返回 `trace`、`agents` 和 `trace_id`，前端会显示实际 Agent 链路，
 例如“主管 → 仓储 → 风控 → 执行”。
+
+## 本地 RAG 知识库
+
+项目内置 4 篇仓储知识文档，覆盖操作规范、审批安全、系统使用和常见问题。
+`KnowledgeAgent` 对这些文档进行 Markdown 分块并建立中英文混合 BM25 索引，
+回答时返回命中的知识片段和来源文件。知识 Agent 只读，不能修改库存，也不能审批。
+
+支持的提问示例：
+
+```text
+库存不足怎么处理？
+FEFO 是什么规则？
+调拨需要哪些审批？
+为什么重复提交没有再次扣减？
+```
+
+默认知识目录是 `knowledge/`，可通过 `KNOWLEDGE_PATH` 修改。
+本地检索不依赖外部向量数据库，模型不可用时仍可返回知识片段。
 
 ## 安全边界（模型绕不过去）
 
@@ -7322,6 +8065,9 @@ python run_server.py              # 默认 127.0.0.1:8000；--port/--host/--relo
 | `/history` | GET | 会话历史（最近 20 轮）+ 待处理槽位，支持前端刷新恢复 |
 | `/tools` | GET | 已注册工具及参数 schema |
 | `/agents` | GET | Agent 职责、工具白名单与写权限 |
+| `/knowledge/status` | GET | 知识库文档数、分块数和来源 |
+| `/knowledge/search` | GET | 检索知识片段并返回来源 |
+| `/knowledge/reload` | POST | 重新加载知识库，仅主管可用 |
 | `/audit` | GET | 审计日志（倒序，`limit` 控制） |
 | `/health` | GET | 匿名健康检查（模型名 / 商品数） |
 
@@ -7330,6 +8076,7 @@ python run_server.py              # 默认 127.0.0.1:8000；--port/--host/--relo
 `replayed`（幂等命中，未重复扣减）、`error`（参数或系统错误）。
 同时返回 `architecture=multi_agent`、实际参与的 `agents` 和结构化 `trace`。
 前端据此渲染状态徽标和审批卡片。
+知识类问题会经过“主管 → 知识库 Agent”，回复中附带文档来源。
 
 `/chat`、`/approve`、`/reject` 不再接受 `role`、`operator` 或 `approver`
 字段。身份和审批权限只从服务器签名 Session 获取，客户端伪造这些字段会得到
@@ -7414,9 +8161,9 @@ audit 并发写、并发调拨总账守恒、工作台聚合、HTTP 幂等重放
 - 生产建议：两版共用同一领域层，固定入口走规则路由，自由文本交给主管 Agent 补参。
 ````
 
-### 30. `MULTI_AGENT_DESIGN.md`
+### 36. `MULTI_AGENT_DESIGN.md`
 
-多 Agent 需求、权限与验收标准　（140 行）
+多 Agent 需求、权限与验收标准　（146 行）
 
 ````markdown
 # 货物管理多 Agent 设计
@@ -7468,6 +8215,7 @@ audit 并发写、并发调拨总账守恒、工作台聚合、HTTP 幂等重放
 |---|---:|---:|---:|---:|
 | `orchestrator_agent` | 是 | 否 | 否 | 否 |
 | `inventory_query_agent` | 是 | 否 | 否 | 否 |
+| `knowledge_agent` | 是 | 否 | 否 | 否 |
 | `warehouse_operations_agent` | 是 | 是 | 否 | 否 |
 | `inventory_control_agent` | 是 | 是 | 否 | 否 |
 | `risk_control_agent` | 是 | 否 | 否 | 否 |
@@ -7506,6 +8254,11 @@ audit 并发写、并发调拨总账守恒、工作台聚合、HTTP 幂等重放
 ### Inventory Query Agent
 
 允许使用 `query_stock`、`stock_alert`，负责库存查询、临期预警和低库存扫描。
+
+### Knowledge Agent
+
+只读检索本地仓储制度、操作规范、审批规则和使用说明，回答时返回知识片段和来源文件；
+不能调用库存写方法，也不能参与审批。
 
 ### Warehouse Operations Agent
 
@@ -7562,4 +8315,4 @@ audit 并发写、并发调拨总账守恒、工作台聚合、HTTP 幂等重放
 ````
 
 ---
-_文档正文 7,565 行，收录代码 7,194 行，由 `tools/build_source_bundle.py` 自动生成，请勿手工编辑。_
+_文档正文 8,318 行，收录代码 7,885 行，由 `tools/build_source_bundle.py` 自动生成，请勿手工编辑。_

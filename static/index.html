@@ -293,6 +293,7 @@
       <button class="chip" data-fill="入库100箱洗衣液到C仓">快速入库</button>
       <button class="chip" data-fill="盘点A仓，牛奶实盘800箱">按实盘盘点</button>
       <button class="chip" data-fill="查临期预警">临期预警</button>
+      <button class="chip" data-fill="库存不足怎么处理">知识库问答</button>
       <button class="chip" data-fill="从A仓出库600箱牛奶">触发审批</button>
     </div>
     <div class="composer">
@@ -734,7 +735,8 @@ async function loadHealth() {
   try {
     const data = await api("/health");
     $("model-badge").textContent =
-      `多 Agent ${data.agent_count} · 模型：${data.model} · 商品 ${data.sku_count} 种`;
+      `多 Agent ${data.agent_count} · 知识库 ${data.knowledge_documents} 篇 · ` +
+      `模型：${data.model} · 商品 ${data.sku_count} 种`;
     $("connection-dot").classList.add("online");
   } catch {
     $("model-badge").textContent = "服务未连接";

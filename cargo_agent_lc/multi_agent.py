@@ -33,6 +33,7 @@ if __package__ in (None, ""):
 
 from . import config
 from .audit import AuditLog
+from .knowledge import KnowledgeBase
 from .memory import Session, SessionMemory
 from .models import Decision, Intent, ParsedIntent, RiskDecision
 from .risk import RiskGate
@@ -68,6 +69,12 @@ AGENT_REGISTRY: dict[str, dict[str, Any]] = {
     "inventory_query_agent": {
         "role": "查询库存批次、效期、临期和低库存风险",
         "allowed_tools": ["query_stock", "stock_alert"],
+        "can_write": False,
+        "can_approve": False,
+    },
+    "knowledge_agent": {
+        "role": "检索本地仓储制度、流程、审批规则和操作说明，并返回文档来源",
+        "allowed_tools": ["search_knowledge"],
         "can_write": False,
         "can_approve": False,
     },
@@ -109,6 +116,7 @@ WRITE_ROUTES = {
     Intent.INBOUND: "warehouse_operations_agent",
     Intent.STOCKTAKE: "inventory_control_agent",
 }
+KNOWLEDGE_ROUTE = {Intent.KNOWLEDGE: "knowledge_agent"}
 
 
 @dataclass(frozen=True)
@@ -182,6 +190,17 @@ class InventoryQueryAgent:
         if intent not in self.allowed_intents:
             raise PermissionError(f"{self.name} 不允许处理 {intent.value}")
         return invoke(ctx, intent, slots)
+
+
+class InventoryKnowledgeAgent:
+    name = "knowledge_agent"
+
+    def execute(self, query: str, top_k: int, ctx: ToolContext,
+                invoke: ToolInvoker) -> dict:
+        return invoke(ctx, Intent.KNOWLEDGE, {
+            "query": query,
+            "top_k": max(1, min(int(top_k), 8)),
+        })
 
 
 class _ProposalAgent:
@@ -304,11 +323,12 @@ class ExecutionService:
 
 class MultiAgentOrchestrator:
     def __init__(self, store: Store, gate: RiskGate, memory: SessionMemory,
-                 audit: AuditLog):
+                 audit: AuditLog, knowledge: KnowledgeBase):
         self.store = store
         self.memory = memory
         self.audit = audit
         self.query_agent = InventoryQueryAgent()
+        self.knowledge_agent = InventoryKnowledgeAgent()
         self.warehouse_agent = WarehouseOperationsAgent()
         self.inventory_agent = InventoryControlAgent()
         self.risk_agent = RiskControlAgent(store, gate, audit)
@@ -341,6 +361,24 @@ class MultiAgentOrchestrator:
                       from_agent="orchestrator_agent")
             return MultiAgentOutcome(payload, "multi_rule", trace.events,
                                      ["orchestrator_agent", agent])
+
+        if parsed.intent is Intent.KNOWLEDGE:
+            trace.add("knowledge_agent", "handoff", "ok",
+                      from_agent="orchestrator_agent", detail="search_knowledge")
+            payload = self.knowledge_agent.execute(
+                str(parsed.slots.get("query") or text),
+                int(parsed.slots.get("top_k", 3)),
+                ctx,
+                invoke,
+            )
+            trace.add("knowledge_agent", "retrieval_completed",
+                      payload.get("status", "error"),
+                      from_agent="orchestrator_agent",
+                      detail=f"sources={','.join(payload.get('data', {}).get('sources', []))}")
+            return MultiAgentOutcome(
+                payload, "multi_rule", trace.events,
+                ["orchestrator_agent", "knowledge_agent"],
+            )
 
         if parsed.intent is Intent.STOCKTAKE and parsed.slots.get("counted_qty") is None:
             trace.add("inventory_control_agent", "handoff", "ok",
@@ -456,6 +494,13 @@ class MultiAgentOrchestrator:
             trace.add(agent, "handoff", "ok", from_agent="orchestrator_agent")
             return MultiAgentOutcome(payload, "multi_model", trace.events,
                                      ["orchestrator_agent", agent])
+        if intent is Intent.KNOWLEDGE:
+            trace.add("knowledge_agent", "handoff", "ok",
+                      from_agent="orchestrator_agent", detail="search_knowledge")
+            return MultiAgentOutcome(
+                payload, "multi_model", trace.events,
+                ["orchestrator_agent", "knowledge_agent"],
+            )
         return MultiAgentOutcome(payload, "multi_model", trace.events,
                                  ["orchestrator_agent"])
 
@@ -522,6 +567,21 @@ def _resolve_sku(store: Store, value: Any) -> str | None:
 def build_resolution_tools(ctx: ToolContext):
     """模型只能读取库存或生成写提案，不能直接执行写操作。"""
     store = ctx.store
+
+    class KnowledgeSearchInput(BaseModel):
+        query: str = Field(min_length=1, max_length=500,
+                           description="要查询的制度、流程、规则或操作问题")
+        top_k: int = Field(default=3, ge=1, le=8,
+                           description="返回的知识片段数量")
+
+    @tool("search_knowledge",
+          description="检索本地仓储制度、操作流程、审批规则和使用说明，返回带来源的知识片段。只读操作。",
+          args_schema=KnowledgeSearchInput)
+    def search_knowledge(query: str, top_k: int = 3) -> str:
+        if ctx.knowledge is None:
+            return _json({"tool": "search_knowledge", "intent": Intent.KNOWLEDGE.value,
+                          "status": "error", "message": "知识库未配置"})
+        return _json(ctx.knowledge.retrieval_payload(query, top_k))
 
     @tool("create_transfer",
           description="生成跨仓调拨提案，不执行库存变更。传入商品、调出仓、调入仓和数量。",
@@ -641,6 +701,6 @@ def build_resolution_tools(ctx: ToolContext):
                                "window_days": int(days)}})
 
     return [
-        query_stock, stock_alert, propose_transfer, propose_outbound,
+        query_stock, stock_alert, search_knowledge, propose_transfer, propose_outbound,
         propose_inbound, propose_stocktake,
     ]

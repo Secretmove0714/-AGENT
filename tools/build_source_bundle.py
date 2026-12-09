@@ -39,6 +39,7 @@ SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
         ("cargo_agent_lc/risk.py", "三层前置闸门 + 执行后回读校验"),
         ("cargo_agent_lc/nlu.py", "规则意图分类与槽位抽取（不调模型）"),
         ("cargo_agent_lc/memory.py", "会话态、待补槽位、幂等指纹，LRU 淘汰"),
+        ("cargo_agent_lc/knowledge.py", "本地 RAG 文档切分、BM25 检索和来源引用"),
         ("cargo_agent_lc/multi_agent.py", "多 Agent 注册、权限、提案、风控与 trace"),
         ("cargo_agent_lc/agent.py", "多 Agent 入口、结果渲染、审批续跑"),
     ]),
@@ -57,6 +58,7 @@ SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
     ]),
     ("测试", "领域、Agent 边界、持久化、并发、HTTP 与 PostgreSQL", [
         ("tests/test_auth.py", "密码登录、Session、角色权限、CSRF 和限流"),
+        ("tests/test_knowledge.py", "RAG 检索、知识 Agent 路由和 HTTP 权限"),
         ("tests/test_lc_flow.py", "领域行为 + agent 图离线验证（假模型）"),
         ("tests/test_optimizations.py", "持久化、内存上限、并发安全、HTTP 层"),
         ("tests/test_direct_execution.py", "模块直接运行与编码兼容"),
@@ -64,6 +66,12 @@ SECTIONS: list[tuple[str, str, list[tuple[str, str]]]] = [
     ]),
     ("验收程序", "独立运行的项目验收测试器", [
         ("acceptance_test.py", "业务、Agent 边界与在线服务验收"),
+    ]),
+    ("知识库", "本地 RAG 文档语料", [
+        ("knowledge/仓储操作规范.md", "库存查询、入出调盘和 FEFO 规则"),
+        ("knowledge/审批与安全规则.md", "角色、审批、幂等和安全边界"),
+        ("knowledge/系统使用说明.md", "登录、业务操作和 trace 使用方式"),
+        ("knowledge/常见问题.md", "常见异常与规则问答"),
     ]),
     ("附录：项目说明", "README 全文（安装、接口、上线 checklist）", [
         ("README.md", "项目说明与使用方式"),

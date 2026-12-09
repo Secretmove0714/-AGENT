@@ -299,12 +299,15 @@ def index(request: Request):
 @app.get("/health")
 def health() -> dict:
     a = get_agent()
+    knowledge = a.knowledge.status()
     return {
         "ok": True,
         "model": a.llm_name,
         "sku_count": len(a.store.catalog),
         "architecture": "multi_agent",
         "agent_count": len(a.multi_agent.agent_catalog()),
+        "knowledge_documents": knowledge["documents"],
+        "knowledge_chunks": knowledge["chunks"],
     }
 
 
@@ -327,6 +330,29 @@ def openapi_schema(_: Identity = Depends(require_identity)) -> dict:
 def agents(_: Identity = Depends(require_identity)) -> dict:
     catalog = get_agent().multi_agent.agent_catalog()
     return {"count": len(catalog), "agents": catalog}
+
+
+@app.get("/knowledge/status")
+def knowledge_status(_: Identity = Depends(require_identity)) -> dict:
+    return get_agent().knowledge.status()
+
+
+@app.get("/knowledge/search")
+def knowledge_search(
+        q: str = Query(min_length=1, max_length=500),
+        top_k: int = Query(3, ge=1, le=8),
+        _: Identity = Depends(require_identity),
+) -> dict:
+    return get_agent().knowledge.retrieval_payload(q, top_k)
+
+
+@app.post("/knowledge/reload")
+def knowledge_reload(
+        request: Request,
+        _: Identity = Depends(require_supervisor),
+) -> dict:
+    validate_origin(request)
+    return get_agent().knowledge.reload()
 
 
 @app.post("/chat")
