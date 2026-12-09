@@ -1,0 +1,646 @@
+"""多 Agent 编排与边界控制。
+
+架构：
+    OrchestratorAgent
+      ├─ InventoryQueryAgent    只读
+      ├─ WarehouseOperationsAgent  仅生成写入提案
+      ├─ InventoryControlAgent     仅生成盘点提案
+      ├─ RiskControlAgent          确定性风险判断与审批建单
+      └─ ExecutionService          唯一库存写入执行者
+
+模型只用于理解长尾指令和补全参数。库存事实来自工具，风险结论来自 RiskGate，
+库存变更只能通过 ExecutionService 调用原有受控工具完成。
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from langchain_core.tools import tool
+from pydantic import BaseModel, Field
+
+# 允许直接运行本文件（在 IDE 里 Run 这个 .py）：补上包上下文，否则相对导入会失败。
+if __package__ in (None, ""):
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    __package__ = "cargo_agent_lc"
+
+from . import config
+from .audit import AuditLog
+from .memory import Session, SessionMemory
+from .models import Decision, Intent, ParsedIntent, RiskDecision
+from .risk import RiskGate
+from .store import Store
+from .tools import (
+    TOOL_BY_INTENT,
+    AlertInput,
+    InboundInput,
+    OutboundInput,
+    QueryStockInput,
+    ToolContext,
+    TransferInput,
+    _json,
+    _norm_wh,
+)
+
+ToolInvoker = Callable[[ToolContext, Intent, dict], dict]
+
+
+class ProposedStocktakeInput(BaseModel):
+    warehouse: str = Field(description="盘点仓，WH-A / WH-B / WH-C")
+    sku: str = Field(description="SKU 编码或商品名")
+    counted_qty: int = Field(ge=0, description="实盘数量")
+
+
+AGENT_REGISTRY: dict[str, dict[str, Any]] = {
+    "orchestrator_agent": {
+        "role": "识别意图、补槽、选择专业 Agent、限制转交次数并汇总结果",
+        "allowed_tools": [],
+        "can_write": False,
+        "can_approve": False,
+    },
+    "inventory_query_agent": {
+        "role": "查询库存批次、效期、临期和低库存风险",
+        "allowed_tools": ["query_stock", "stock_alert"],
+        "can_write": False,
+        "can_approve": False,
+    },
+    "warehouse_operations_agent": {
+        "role": "生成入库、出库和调拨的结构化操作提案",
+        "allowed_tools": ["create_transfer", "create_outbound", "create_inbound"],
+        "can_write": False,
+        "can_approve": False,
+    },
+    "inventory_control_agent": {
+        "role": "生成盘点清单和盘点调整提案",
+        "allowed_tools": ["run_stocktake"],
+        "can_write": False,
+        "can_approve": False,
+    },
+    "risk_control_agent": {
+        "role": "确定性校验库存、配额、金额、仓库和品类，并创建审批工单",
+        "allowed_tools": [],
+        "can_write": False,
+        "can_approve": False,
+    },
+    "execution_service": {
+        "role": "唯一允许执行库存写入并进行回读校验的服务",
+        "allowed_tools": [
+            "create_transfer", "create_outbound", "create_inbound", "run_stocktake"
+        ],
+        "can_write": True,
+        "can_approve": False,
+    },
+}
+
+READ_ROUTES = {
+    Intent.QUERY_STOCK: "inventory_query_agent",
+    Intent.ALERT: "inventory_query_agent",
+}
+WRITE_ROUTES = {
+    Intent.TRANSFER: "warehouse_operations_agent",
+    Intent.OUTBOUND: "warehouse_operations_agent",
+    Intent.INBOUND: "warehouse_operations_agent",
+    Intent.STOCKTAKE: "inventory_control_agent",
+}
+
+
+@dataclass(frozen=True)
+class ActionProposal:
+    proposal_id: str
+    trace_id: str
+    intent: Intent
+    slots: dict
+    requested_by: str
+    session_id: str
+    role: str
+    operator: str
+    agent: str
+
+    def as_dict(self) -> dict:
+        return {
+            "proposal_id": self.proposal_id,
+            "trace_id": self.trace_id,
+            "intent": self.intent.value,
+            "slots": self.slots,
+            "requested_by": self.requested_by,
+            "session_id": self.session_id,
+            "role": self.role,
+            "operator": self.operator,
+            "agent": self.agent,
+        }
+
+
+@dataclass(frozen=True)
+class ApprovedProposal:
+    proposal: ActionProposal
+    decision: RiskDecision
+
+
+@dataclass
+class MultiAgentOutcome:
+    payload: dict
+    path: str
+    trace: list[dict] = field(default_factory=list)
+    agents: list[str] = field(default_factory=list)
+
+
+class TraceRecorder:
+    def __init__(self, audit: AuditLog):
+        self.audit = audit
+        self.trace_id = f"T{uuid.uuid4().hex[:12].upper()}"
+        self.events: list[dict] = []
+
+    def add(self, agent: str, action: str, status: str,
+            *, from_agent: str | None = None, detail: str = "") -> None:
+        event = {
+            "seq": len(self.events) + 1,
+            "trace_id": self.trace_id,
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "from": from_agent,
+            "agent": agent,
+            "action": action,
+            "status": status,
+            "detail": detail,
+        }
+        self.events.append(event)
+        self.audit.write("agent_trace", **event)
+
+
+class InventoryQueryAgent:
+    name = "inventory_query_agent"
+    allowed_intents = frozenset(READ_ROUTES)
+
+    def execute(self, intent: Intent, slots: dict, ctx: ToolContext,
+                invoke: ToolInvoker) -> dict:
+        if intent not in self.allowed_intents:
+            raise PermissionError(f"{self.name} 不允许处理 {intent.value}")
+        return invoke(ctx, intent, slots)
+
+
+class _ProposalAgent:
+    name = ""
+    allowed_intents: frozenset[Intent] = frozenset()
+
+    def propose(self, parsed: ParsedIntent, session: Session, operator: str,
+                role: str, trace_id: str) -> ActionProposal:
+        if parsed.intent not in self.allowed_intents:
+            raise PermissionError(f"{self.name} 不允许处理 {parsed.intent.value}")
+        if parsed.missing:
+            raise ValueError("缺少必要参数：" + "、".join(parsed.missing))
+        return ActionProposal(
+            proposal_id=f"P{uuid.uuid4().hex[:10].upper()}",
+            trace_id=trace_id,
+            intent=parsed.intent,
+            slots=dict(parsed.slots),
+            requested_by=session.session_id,
+            session_id=session.session_id,
+            role=role,
+            operator=operator,
+            agent=self.name,
+        )
+
+
+class WarehouseOperationsAgent(_ProposalAgent):
+    name = "warehouse_operations_agent"
+    allowed_intents = frozenset({
+        Intent.TRANSFER, Intent.OUTBOUND, Intent.INBOUND,
+    })
+
+
+class InventoryControlAgent(_ProposalAgent):
+    name = "inventory_control_agent"
+    allowed_intents = frozenset({Intent.STOCKTAKE})
+
+
+class RiskControlAgent:
+    name = "risk_control_agent"
+
+    def __init__(self, store: Store, gate: RiskGate, audit: AuditLog):
+        self.store = store
+        self.gate = gate
+        self.audit = audit
+
+    def approve(self, proposal: ActionProposal, session: Session,
+                *, raw: str = "") -> tuple[RiskDecision, ApprovedProposal | None]:
+        parsed = ParsedIntent(intent=proposal.intent, slots=dict(proposal.slots))
+        decision = self.gate.precheck(parsed, proposal.role)
+        self.audit.write(
+            "risk",
+            session=proposal.session_id,
+            trace_id=proposal.trace_id,
+            proposal_id=proposal.proposal_id,
+            agent=self.name,
+            decision=decision.as_dict(),
+        )
+
+        if decision.decision is Decision.NEED_APPROVAL:
+            ticket_id = self.store.create_ticket({
+                "intent": proposal.intent.value,
+                "slots": dict(proposal.slots),
+                "role": proposal.role,
+                "operator": proposal.operator,
+                "session_id": proposal.session_id,
+                "reasons": decision.reasons,
+                "tool": TOOL_BY_INTENT[proposal.intent],
+                "raw": raw,
+                "trace_id": proposal.trace_id,
+                "proposal_id": proposal.proposal_id,
+                "requested_by_agent": proposal.agent,
+            })
+            decision.ticket_id = ticket_id
+            session.pending_ticket = ticket_id
+            self.audit.write(
+                "approval_required",
+                session=proposal.session_id,
+                trace_id=proposal.trace_id,
+                proposal_id=proposal.proposal_id,
+                ticket=ticket_id,
+                reasons=decision.reasons,
+            )
+
+        if decision.decision is Decision.ALLOW:
+            return decision, ApprovedProposal(proposal=proposal, decision=decision)
+        return decision, None
+
+    def recheck_approved_ticket(
+            self, proposal: ActionProposal) -> tuple[RiskDecision, ApprovedProposal | None]:
+        """人工审批后按最高配额再次核验，但不重复创建工单。"""
+        decision = self.gate.precheck(
+            ParsedIntent(intent=proposal.intent, slots=dict(proposal.slots)), "admin"
+        )
+        self.audit.write(
+            "approval_recheck",
+            session=proposal.session_id,
+            trace_id=proposal.trace_id,
+            proposal_id=proposal.proposal_id,
+            agent=self.name,
+            decision=decision.as_dict(),
+        )
+        if decision.decision is Decision.ALLOW:
+            return decision, ApprovedProposal(proposal=proposal, decision=decision)
+        return decision, None
+
+
+class ExecutionService:
+    name = "execution_service"
+    allowed_intents = frozenset(WRITE_ROUTES)
+
+    def execute(self, approved: ApprovedProposal, ctx: ToolContext,
+                invoke: ToolInvoker) -> dict:
+        proposal = approved.proposal
+        if proposal.intent not in self.allowed_intents:
+            raise PermissionError(f"{self.name} 不允许执行 {proposal.intent.value}")
+        if approved.decision.decision is not Decision.ALLOW:
+            raise PermissionError("未获风险控制 Agent 放行")
+        return invoke(ctx, proposal.intent, proposal.slots)
+
+
+class MultiAgentOrchestrator:
+    def __init__(self, store: Store, gate: RiskGate, memory: SessionMemory,
+                 audit: AuditLog):
+        self.store = store
+        self.memory = memory
+        self.audit = audit
+        self.query_agent = InventoryQueryAgent()
+        self.warehouse_agent = WarehouseOperationsAgent()
+        self.inventory_agent = InventoryControlAgent()
+        self.risk_agent = RiskControlAgent(store, gate, audit)
+        self.executor = ExecutionService()
+
+    @staticmethod
+    def agent_catalog() -> dict[str, dict[str, Any]]:
+        return AGENT_REGISTRY
+
+    def _proposal_agent(self, intent: Intent) -> _ProposalAgent:
+        if intent in self.warehouse_agent.allowed_intents:
+            return self.warehouse_agent
+        if intent in self.inventory_agent.allowed_intents:
+            return self.inventory_agent
+        raise PermissionError(f"没有可处理 {intent.value} 的写入 Agent")
+
+    def run_parsed(self, parsed: ParsedIntent, session: Session, text: str,
+                   operator: str, role: str, ctx: ToolContext,
+                   invoke: ToolInvoker) -> MultiAgentOutcome:
+        trace = TraceRecorder(self.audit)
+        trace.add("orchestrator_agent", "request_received", "ok",
+                  from_agent="user", detail=f"intent={parsed.intent.value}")
+
+        if parsed.intent in READ_ROUTES:
+            agent = READ_ROUTES[parsed.intent]
+            trace.add(agent, "handoff", "ok", from_agent="orchestrator_agent",
+                      detail=parsed.intent.value)
+            payload = self.query_agent.execute(parsed.intent, parsed.slots, ctx, invoke)
+            trace.add(agent, "read_completed", payload.get("status", "error"),
+                      from_agent="orchestrator_agent")
+            return MultiAgentOutcome(payload, "multi_rule", trace.events,
+                                     ["orchestrator_agent", agent])
+
+        if parsed.intent is Intent.STOCKTAKE and parsed.slots.get("counted_qty") is None:
+            trace.add("inventory_control_agent", "handoff", "ok",
+                      from_agent="orchestrator_agent", detail="book_list")
+            payload = invoke(ctx, Intent.STOCKTAKE, parsed.slots)
+            trace.add("inventory_control_agent", "book_list_completed",
+                      payload.get("status", "error"), from_agent="orchestrator_agent")
+            return MultiAgentOutcome(
+                payload, "multi_rule", trace.events,
+                ["orchestrator_agent", "inventory_control_agent"],
+            )
+
+        if parsed.intent not in WRITE_ROUTES:
+            raise ValueError(f"不支持的意图：{parsed.intent.value}")
+
+        proposal_agent = self._proposal_agent(parsed.intent)
+        trace.add(proposal_agent.name, "handoff", "ok",
+                  from_agent="orchestrator_agent", detail=parsed.intent.value)
+        proposal = proposal_agent.propose(parsed, session, operator, role, trace.trace_id)
+        trace.add(proposal_agent.name, "proposal_created", "ok",
+                  from_agent="orchestrator_agent", detail=proposal.proposal_id)
+        return self.run_proposal(
+            proposal, session, ctx, invoke, trace,
+            path_source="multi_rule",
+            agents=["orchestrator_agent", proposal_agent.name],
+            raw=text,
+        )
+
+    def run_proposal(self, proposal: ActionProposal, session: Session,
+                     ctx: ToolContext, invoke: ToolInvoker,
+                     trace: TraceRecorder | None = None, *,
+                     path_source: str = "multi_rule",
+                     agents: list[str] | None = None,
+                     raw: str = "") -> MultiAgentOutcome:
+        trace = trace or TraceRecorder(self.audit)
+        agents = list(agents or ["orchestrator_agent", proposal.agent])
+        trace.add("risk_control_agent", "handoff", "ok",
+                  from_agent=proposal.agent, detail=proposal.proposal_id)
+        decision, approved = self.risk_agent.approve(
+            proposal, session, raw=raw)
+        agents.append("risk_control_agent")
+        trace.add("risk_control_agent", "decision", decision.decision.value,
+                  detail="; ".join(decision.reasons))
+
+        if decision.decision is Decision.REJECT:
+            payload = {
+                "tool": TOOL_BY_INTENT[proposal.intent],
+                "intent": proposal.intent.value,
+                "slots": proposal.slots,
+                "status": "blocked",
+                "reasons": decision.reasons,
+                "risk": decision.as_dict(),
+                "trace_id": trace.trace_id,
+            }
+            return MultiAgentOutcome(payload, path_source, trace.events, agents)
+
+        if decision.decision is Decision.NEED_APPROVAL:
+            payload = {
+                "tool": TOOL_BY_INTENT[proposal.intent],
+                "intent": proposal.intent.value,
+                "slots": proposal.slots,
+                "status": "need_approval",
+                "ticket_id": decision.ticket_id,
+                "reasons": decision.reasons,
+                "risk": decision.as_dict(),
+                "trace_id": trace.trace_id,
+            }
+            return MultiAgentOutcome(payload, path_source, trace.events, agents)
+
+        assert approved is not None
+        trace.add("execution_service", "handoff", "ok",
+                  from_agent="risk_control_agent", detail=proposal.proposal_id)
+        agents.append("execution_service")
+        payload = self.executor.execute(approved, ctx, invoke)
+        payload["trace_id"] = trace.trace_id
+        trace.add("execution_service", "execution_completed",
+                  payload.get("status", "error"), from_agent="risk_control_agent")
+        return MultiAgentOutcome(payload, path_source, trace.events, agents)
+
+    def run_model_resolution(self, parsed: ParsedIntent, payload: dict,
+                             session: Session, operator: str, role: str,
+                             ctx: ToolContext, invoke: ToolInvoker,
+                             *, raw: str = "") -> MultiAgentOutcome:
+        trace = TraceRecorder(self.audit)
+        trace.add("orchestrator_agent", "model_resolution", "ok",
+                  from_agent="user", detail=f"model_payload={payload.get('status')}")
+
+        intent = Intent(payload.get("intent", parsed.intent.value))
+        slots = dict(payload.get("slots") or {})
+        if payload.get("status") == "proposed":
+            proposal = ActionProposal(
+                proposal_id=f"P{uuid.uuid4().hex[:10].upper()}",
+                trace_id=trace.trace_id,
+                intent=intent,
+                slots=slots,
+                requested_by=session.session_id,
+                session_id=session.session_id,
+                role=role,
+                operator=operator,
+                agent=self._proposal_agent(intent).name,
+            )
+            trace.add(proposal.agent, "proposal_created", "ok",
+                      from_agent="orchestrator_agent", detail=proposal.proposal_id)
+            return self.run_proposal(
+                proposal, session, ctx, invoke, trace,
+                path_source="multi_model",
+                agents=["orchestrator_agent", proposal.agent],
+                raw=raw,
+            )
+
+        if intent in READ_ROUTES:
+            agent = READ_ROUTES[intent]
+            trace.add(agent, "handoff", "ok", from_agent="orchestrator_agent")
+            return MultiAgentOutcome(payload, "multi_model", trace.events,
+                                     ["orchestrator_agent", agent])
+        return MultiAgentOutcome(payload, "multi_model", trace.events,
+                                 ["orchestrator_agent"])
+
+    def execute_approved_ticket(
+            self, ticket_id: str, intent: Intent, slots: dict,
+            session: Session, operator: str, approver: str, role: str,
+            ctx: ToolContext, invoke: ToolInvoker, *,
+            requested_by_agent: str = "") -> MultiAgentOutcome:
+        trace = TraceRecorder(self.audit)
+        proposal_agent = requested_by_agent or self._proposal_agent(intent).name
+        proposal = ActionProposal(
+            proposal_id=f"P{uuid.uuid4().hex[:10].upper()}",
+            trace_id=trace.trace_id,
+            intent=intent,
+            slots=dict(slots),
+            requested_by=session.session_id,
+            session_id=session.session_id,
+            role=role,
+            operator=operator,
+            agent=proposal_agent,
+        )
+        agents = ["orchestrator_agent", proposal_agent]
+        trace.add("orchestrator_agent", "approval_received", "ok",
+                  from_agent="human_approver",
+                  detail=f"ticket={ticket_id}; approver={approver}")
+        trace.add("risk_control_agent", "approval_recheck", "started",
+                  from_agent="orchestrator_agent", detail=proposal.proposal_id)
+        agents.append("risk_control_agent")
+        decision, approved = self.risk_agent.recheck_approved_ticket(proposal)
+        trace.add("risk_control_agent", "approval_recheck",
+                  decision.decision.value, detail="; ".join(decision.reasons))
+        if approved is None:
+            payload = {
+                "tool": TOOL_BY_INTENT[intent],
+                "intent": intent.value,
+                "slots": slots,
+                "status": "blocked",
+                "reasons": decision.reasons,
+                "risk": decision.as_dict(),
+                "ticket_id": ticket_id,
+                "trace_id": trace.trace_id,
+            }
+            return MultiAgentOutcome(payload, "multi_approval", trace.events, agents)
+
+        trace.add("execution_service", "approval_handoff", "ok",
+                  from_agent="risk_control_agent", detail=ticket_id)
+        agents.append("execution_service")
+        payload = self.executor.execute(approved, ctx, invoke)
+        payload["trace_id"] = trace.trace_id
+        trace.add("execution_service", "approval_execution_completed",
+                  payload.get("status", "error"), from_agent="risk_control_agent")
+        return MultiAgentOutcome(payload, "multi_approval", trace.events, agents)
+
+
+def _resolve_sku(store: Store, value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.upper() in store.catalog:
+        return text.upper()
+    return store.find_sku(text)
+
+
+def build_resolution_tools(ctx: ToolContext):
+    """模型只能读取库存或生成写提案，不能直接执行写操作。"""
+    store = ctx.store
+
+    @tool("create_transfer",
+          description="生成跨仓调拨提案，不执行库存变更。传入商品、调出仓、调入仓和数量。",
+          args_schema=TransferInput)
+    def propose_transfer(sku: str, from_wh: str, to_wh: str, qty: int,
+                         batch: str | None = None) -> str:
+        slots = {"sku": _resolve_sku(store, sku), "from_wh": _norm_wh(from_wh),
+                 "to_wh": _norm_wh(to_wh), "qty": int(qty), "batch": batch}
+        if not slots["sku"]:
+            return _json({"tool": "create_transfer", "intent": Intent.TRANSFER.value,
+                          "slots": slots, "status": "error",
+                          "message": f"无法识别商品：{sku}"})
+        return _json({"tool": "create_transfer", "intent": Intent.TRANSFER.value,
+                      "slots": slots, "status": "proposed"})
+
+    @tool("create_outbound",
+          description="生成出库提案，不执行库存变更。传入商品、仓库和数量。",
+          args_schema=OutboundInput)
+    def propose_outbound(sku: str, warehouse: str, qty: int,
+                         batch: str | None = None) -> str:
+        slots = {"sku": _resolve_sku(store, sku), "warehouse": _norm_wh(warehouse),
+                 "qty": int(qty), "batch": batch}
+        if not slots["sku"]:
+            return _json({"tool": "create_outbound", "intent": Intent.OUTBOUND.value,
+                          "slots": slots, "status": "error",
+                          "message": f"无法识别商品：{sku}"})
+        return _json({"tool": "create_outbound", "intent": Intent.OUTBOUND.value,
+                      "slots": slots, "status": "proposed"})
+
+    @tool("create_inbound",
+          description="生成入库提案，不执行库存变更。传入商品、仓库和数量。",
+          args_schema=InboundInput)
+    def propose_inbound(sku: str, warehouse: str, qty: int, batch: str | None = None,
+                        exp_days: int = 180) -> str:
+        slots = {"sku": _resolve_sku(store, sku), "warehouse": _norm_wh(warehouse),
+                 "qty": int(qty), "batch": batch, "exp_days": int(exp_days)}
+        if not slots["sku"]:
+            return _json({"tool": "create_inbound", "intent": Intent.INBOUND.value,
+                          "slots": slots, "status": "error",
+                          "message": f"无法识别商品：{sku}"})
+        return _json({"tool": "create_inbound", "intent": Intent.INBOUND.value,
+                      "slots": slots, "status": "proposed"})
+
+    @tool("run_stocktake",
+          description="生成盘点调账提案，不执行库存变更。",
+          args_schema=ProposedStocktakeInput)
+    def propose_stocktake(warehouse: str, sku: str, counted_qty: int) -> str:
+        slots = {"warehouse": _norm_wh(warehouse),
+                 "sku": _resolve_sku(store, sku),
+                 "counted_qty": int(counted_qty)}
+        if not slots["sku"]:
+            return _json({"tool": "run_stocktake", "intent": Intent.STOCKTAKE.value,
+                          "slots": slots, "status": "error",
+                          "message": f"无法识别商品：{sku}"})
+        return _json({"tool": "run_stocktake", "intent": Intent.STOCKTAKE.value,
+                      "slots": slots, "status": "proposed"})
+
+    @tool("query_stock",
+          description="查询库存，按批次展开并含效期。只读操作。",
+          args_schema=QueryStockInput)
+    def query_stock(sku: str | None = None, warehouse: str | None = None) -> str:
+        sku_code = _resolve_sku(store, sku)
+        wh = _norm_wh(warehouse)
+        if sku and not sku_code:
+            return _json({"tool": "query_stock", "intent": Intent.QUERY_STOCK.value,
+                          "status": "error", "message": f"无法识别商品：{sku}"})
+        slots = {"sku": sku_code, "warehouse": wh}
+        rows = []
+        for line in store.lines(slots["sku"], slots["warehouse"]):
+            info = store.sku_info(line.sku)
+            days = line.days_to_expire()
+            rows.append({
+                "sku": line.sku, "name": info.name if info else line.sku,
+                "warehouse": line.warehouse, "batch": line.batch, "qty": line.qty,
+                "unit": info.unit if info else "件",
+                "exp_date": line.exp_date.isoformat() if line.exp_date else None,
+                "days_to_expire": days,
+                "urgent": days is not None and days <= config.EXPIRY_URGENT_DAYS,
+            })
+        return _json({"tool": "query_stock", "intent": Intent.QUERY_STOCK.value,
+                      "status": "done",
+                      "data": {"rows": rows, "total": sum(row["qty"] for row in rows),
+                               "by_sku": {}}})
+
+    @tool("stock_alert",
+          description="扫描临期批次和低库存商品。只读操作。",
+          args_schema=AlertInput)
+    def stock_alert(days: int = config.EXPIRY_WARN_DAYS) -> str:
+        expiring = []
+        totals: dict[tuple[str, str], int] = {}
+        for line in store.lines():
+            totals[(line.sku, line.warehouse)] = (
+                totals.get((line.sku, line.warehouse), 0) + line.qty
+            )
+            if line.qty > 0:
+                info = store.sku_info(line.sku)
+                left = line.days_to_expire()
+                if left is not None and left <= int(days):
+                    expiring.append({
+                        "sku": line.sku, "name": info.name if info else line.sku,
+                        "warehouse": line.warehouse, "batch": line.batch,
+                        "qty": line.qty, "unit": info.unit if info else "件",
+                        "exp_date": line.exp_date.isoformat() if line.exp_date else None,
+                        "days_to_expire": left,
+                        "urgent": left <= config.EXPIRY_URGENT_DAYS,
+                    })
+        low = []
+        for (sku, warehouse), qty in totals.items():
+            info = store.sku_info(sku)
+            safety = config.SAFETY_STOCK.get(sku, config.DEFAULT_SAFETY_STOCK)
+            if info and qty < safety:
+                low.append({"sku": sku, "name": info.name, "warehouse": warehouse,
+                            "qty": qty, "safety": safety, "gap": safety - qty})
+        return _json({"tool": "stock_alert", "intent": Intent.ALERT.value,
+                      "status": "done",
+                      "data": {"expiring": expiring, "low_stock": low,
+                               "window_days": int(days)}})
+
+    return [
+        query_stock, stock_alert, propose_transfer, propose_outbound,
+        propose_inbound, propose_stocktake,
+    ]

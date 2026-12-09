@@ -1,0 +1,11 @@
+# Agent 层依赖
+langchain>=1.0
+langchain-openai>=1.0
+python-dotenv>=1.0
+
+# 数据层：PostgreSQL（DB_URL 未配置时不装也能跑，走内存版）
+psycopg[binary,pool]>=3.2
+
+# HTTP 入口
+fastapi>=0.110
+uvicorn[standard]>=0.27

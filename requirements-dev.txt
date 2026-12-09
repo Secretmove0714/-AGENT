@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# 测试与 HTTP 注入
+pytest>=8.0
+httpx>=0.27

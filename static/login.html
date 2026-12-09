@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>登录 · 货物管理 Agent</title>
+<style>
+  :root {
+    --bg: #eef2f7;
+    --panel: #ffffff;
+    --panel-soft: #f8fafc;
+    --border: #dfe6ef;
+    --text: #172033;
+    --muted: #667085;
+    --accent: #175cd3;
+    --danger: #b42318;
+    --danger-soft: #feeceb;
+    --shadow: 0 22px 60px rgba(34, 52, 84, .14);
+  }
+  * { box-sizing: border-box; }
+  html, body { min-height: 100%; margin: 0; }
+  body {
+    min-height: 100vh;
+    min-height: 100dvh;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    color: var(--text);
+    background:
+      radial-gradient(circle at 12% 8%, rgba(23, 92, 211, .14), transparent 30rem),
+      linear-gradient(155deg, #f8fbff 0, var(--bg) 62%, #e8eef7 100%);
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+  }
+  .login-card {
+    width: min(430px, 100%);
+    padding: 34px;
+    border: 1px solid rgba(223, 230, 239, .95);
+    border-radius: 22px;
+    background: var(--panel);
+    box-shadow: var(--shadow);
+  }
+  .brand { display: flex; align-items: center; gap: 13px; }
+  .brand-mark {
+    width: 44px; height: 44px;
+    display: grid; place-items: center;
+    border-radius: 14px;
+    color: #fff; font-size: 19px; font-weight: 800;
+    background: linear-gradient(145deg, #175cd3, #3b82f6);
+    box-shadow: 0 9px 22px rgba(23, 92, 211, .25);
+  }
+  .brand h1 { margin: 0; font-size: 20px; font-weight: 750; }
+  .brand p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
+  .intro {
+    margin: 25px 0 18px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.7;
+  }
+  form { display: flex; flex-direction: column; gap: 12px; }
+  .password-wrap { position: relative; }
+  #password {
+    width: 100%;
+    height: 50px;
+    padding: 0 74px 0 15px;
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    font-size: 15px;
+    outline: none;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  #password:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 4px rgba(23, 92, 211, .11);
+  }
+  #toggle-password {
+    position: absolute;
+    top: 50%; right: 9px;
+    transform: translateY(-50%);
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    padding: 8px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  #caps-hint {
+    display: none;
+    margin-top: -4px;
+    color: #b54708;
+    font-size: 12px;
+  }
+  #error-message {
+    display: none;
+    padding: 10px 12px;
+    border-radius: 9px;
+    color: var(--danger);
+    background: var(--danger-soft);
+    font-size: 12px;
+    line-height: 1.5;
+  }
+  #login-button {
+    height: 48px;
+    border: 0;
+    border-radius: 11px;
+    color: #fff;
+    background: var(--accent);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background .15s, opacity .15s;
+  }
+  #login-button:hover:not(:disabled) { background: #1249a7; }
+  #login-button:disabled { opacity: .6; cursor: wait; }
+  .secure-note {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.6;
+    text-align: center;
+  }
+  @media (max-width: 520px) {
+    body { padding: 14px; align-items: start; padding-top: 12vh; }
+    .login-card { padding: 26px 22px; border-radius: 18px; }
+  }
+</style>
+</head>
+<body>
+<main class="login-card">
+  <div class="brand">
+    <div class="brand-mark">货</div>
+    <div>
+      <h1>货物管理 Agent</h1>
+      <p>库存 · 风险 · 审批一体化</p>
+    </div>
+  </div>
+  <p class="intro">请输入登录密码。</p>
+  <form id="login-form" novalidate>
+    <div class="password-wrap">
+      <label for="password" hidden>密码</label>
+      <input id="password" name="password" type="password"
+             placeholder="请输入密码" autocomplete="current-password" autofocus>
+      <button id="toggle-password" type="button" aria-controls="password">显示</button>
+    </div>
+    <div id="caps-hint" role="status">Caps Lock 已开启</div>
+    <div id="error-message" role="alert" aria-live="polite"></div>
+    <button id="login-button" type="submit">登录</button>
+  </form>
+  <div class="secure-note">登录身份由服务器安全校验</div>
+</main>
+<script>
+const form = document.getElementById("login-form");
+const password = document.getElementById("password");
+const toggle = document.getElementById("toggle-password");
+const button = document.getElementById("login-button");
+const errorMessage = document.getElementById("error-message");
+const capsHint = document.getElementById("caps-hint");
+let submitting = false;
+
+function showError(message) {
+  errorMessage.textContent = message;
+  errorMessage.style.display = "block";
+}
+
+function clearError() {
+  errorMessage.textContent = "";
+  errorMessage.style.display = "none";
+}
+
+function updateCapsLock(event) {
+  if (typeof event.getModifierState !== "function") return;
+  capsHint.style.display = event.getModifierState("CapsLock") ? "block" : "none";
+}
+
+toggle.addEventListener("click", () => {
+  const showing = password.type === "text";
+  password.type = showing ? "password" : "text";
+  toggle.textContent = showing ? "显示" : "隐藏";
+  toggle.setAttribute("aria-label", showing ? "显示密码" : "隐藏密码");
+  password.focus();
+});
+
+password.addEventListener("keydown", updateCapsLock);
+password.addEventListener("keyup", updateCapsLock);
+password.addEventListener("input", clearError);
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (submitting) return;
+  clearError();
+  const value = password.value;
+  if (!value) {
+    showError("请输入密码");
+    password.focus();
+    return;
+  }
+
+  submitting = true;
+  button.disabled = true;
+  button.textContent = "登录中…";
+  try {
+    const response = await fetch("/auth/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({password: value})
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && data.status === "ok") {
+      window.location.replace(data.redirect || "/");
+      return;
+    }
+    if (response.status === 401) {
+      showError("密码错误，请重试");
+    } else if (response.status === 429) {
+      showError("尝试次数过多，请稍后再试");
+    } else {
+      showError("登录失败，请稍后重试");
+    }
+    password.select();
+  } catch {
+    showError("网络异常，请稍后重试");
+  } finally {
+    submitting = false;
+    button.disabled = false;
+    button.textContent = "登录";
+  }
+});
+
+window.addEventListener("load", () => password.focus());
+</script>
+</body>
+</html>
