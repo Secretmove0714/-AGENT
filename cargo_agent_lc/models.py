@@ -14,6 +14,7 @@ class Intent(str, Enum):
     TRANSFER = "transfer"
     STOCKTAKE = "stocktake"
     ALERT = "alert"
+    KNOWLEDGE = "knowledge"
     UNKNOWN = "unknown"
 
 

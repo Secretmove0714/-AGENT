@@ -59,6 +59,7 @@ DB_URL=postgresql://cargo:cargo123@localhost:5432/cargo python run_server.py
 用户输入
   → Orchestrator Agent（意图、补槽、分派）
       ├─ InventoryQueryAgent        只读查询 / 风险扫描
+      ├─ KnowledgeAgent             制度、流程和操作说明检索
       ├─ WarehouseOperationsAgent   只生成入出调提案
       ├─ InventoryControlAgent      账面清单 / 盘点提案
       ├─ RiskControlAgent           确定性风控、审批建单、审批复核
@@ -71,6 +72,24 @@ DB_URL=postgresql://cargo:cargo123@localhost:5432/cargo python run_server.py
 
 每次请求返回 `trace`、`agents` 和 `trace_id`，前端会显示实际 Agent 链路，
 例如“主管 → 仓储 → 风控 → 执行”。
+
+## 本地 RAG 知识库
+
+项目内置 4 篇仓储知识文档，覆盖操作规范、审批安全、系统使用和常见问题。
+`KnowledgeAgent` 对这些文档进行 Markdown 分块并建立中英文混合 BM25 索引，
+回答时返回命中的知识片段和来源文件。知识 Agent 只读，不能修改库存，也不能审批。
+
+支持的提问示例：
+
+```text
+库存不足怎么处理？
+FEFO 是什么规则？
+调拨需要哪些审批？
+为什么重复提交没有再次扣减？
+```
+
+默认知识目录是 `knowledge/`，可通过 `KNOWLEDGE_PATH` 修改。
+本地检索不依赖外部向量数据库，模型不可用时仍可返回知识片段。
 
 ## 安全边界（模型绕不过去）
 
@@ -172,6 +191,9 @@ python run_server.py              # 默认 127.0.0.1:8000；--port/--host/--relo
 | `/history` | GET | 会话历史（最近 20 轮）+ 待处理槽位，支持前端刷新恢复 |
 | `/tools` | GET | 已注册工具及参数 schema |
 | `/agents` | GET | Agent 职责、工具白名单与写权限 |
+| `/knowledge/status` | GET | 知识库文档数、分块数和来源 |
+| `/knowledge/search` | GET | 检索知识片段并返回来源 |
+| `/knowledge/reload` | POST | 重新加载知识库，仅主管可用 |
 | `/audit` | GET | 审计日志（倒序，`limit` 控制） |
 | `/health` | GET | 匿名健康检查（模型名 / 商品数） |
 
@@ -180,6 +202,7 @@ python run_server.py              # 默认 127.0.0.1:8000；--port/--host/--relo
 `replayed`（幂等命中，未重复扣减）、`error`（参数或系统错误）。
 同时返回 `architecture=multi_agent`、实际参与的 `agents` 和结构化 `trace`。
 前端据此渲染状态徽标和审批卡片。
+知识类问题会经过“主管 → 知识库 Agent”，回复中附带文档来源。
 
 `/chat`、`/approve`、`/reject` 不再接受 `role`、`operator` 或 `approver`
 字段。身份和审批权限只从服务器签名 Session 获取，客户端伪造这些字段会得到

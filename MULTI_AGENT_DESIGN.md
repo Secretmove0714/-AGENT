@@ -47,6 +47,7 @@
 |---|---:|---:|---:|---:|
 | `orchestrator_agent` | 是 | 否 | 否 | 否 |
 | `inventory_query_agent` | 是 | 否 | 否 | 否 |
+| `knowledge_agent` | 是 | 否 | 否 | 否 |
 | `warehouse_operations_agent` | 是 | 是 | 否 | 否 |
 | `inventory_control_agent` | 是 | 是 | 否 | 否 |
 | `risk_control_agent` | 是 | 否 | 否 | 否 |
@@ -85,6 +86,11 @@
 ### Inventory Query Agent
 
 允许使用 `query_stock`、`stock_alert`，负责库存查询、临期预警和低库存扫描。
+
+### Knowledge Agent
+
+只读检索本地仓储制度、操作规范、审批规则和使用说明，回答时返回知识片段和来源文件；
+不能调用库存写方法，也不能参与审批。
 
 ### Warehouse Operations Agent
 

@@ -39,6 +39,7 @@ WAREHOUSE_DESC = "WH-A / WH-B / WH-C"
 TOOL_BY_INTENT = {
     Intent.QUERY_STOCK: "query_stock",
     Intent.ALERT: "stock_alert",
+    Intent.KNOWLEDGE: "search_knowledge",
     Intent.TRANSFER: "create_transfer",
     Intent.OUTBOUND: "create_outbound",
     Intent.INBOUND: "create_inbound",
@@ -55,6 +56,7 @@ class ToolContext:
     operator: str = "system"
     session_id: str = "default"
     role: str = config.DEFAULT_ROLE
+    knowledge: Any = None
 
 
 # --------------------------------------------------------------------- 工具函数

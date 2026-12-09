@@ -209,6 +209,7 @@ class AcceptanceTester:
     def check_multi_agent_controls(self) -> str:
         agent = fresh_agent()
         query = agent.handle("查一下A仓的牛奶还有多少", "accept-agents-query")
+        knowledge = agent.handle("库存不足怎么处理", "accept-knowledge")
         write = agent.handle("从A仓调5箱牛奶到B仓", "accept-agents-write")
         require(query["agents"] == ["orchestrator_agent", "inventory_query_agent"],
                 "查询 Agent 分派不正确")
@@ -221,7 +222,10 @@ class AcceptanceTester:
                 "提案 Agent 不应拥有写权限")
         require(catalog["execution_service"]["can_write"],
                 "执行服务缺少写权限")
-        return "查询、提案、风控、执行权限隔离正确"
+        require(knowledge["intent"] == "knowledge" and
+                knowledge["agents"] == ["orchestrator_agent", "knowledge_agent"],
+                "知识库问答路由不正确")
+        return "查询、知识、提案、风控、执行权限隔离正确"
 
     # ------------------------------------------------------------------ HTTP 测试
     def _json_request(self, path: str, *, method: str = "GET",
@@ -255,12 +259,14 @@ class AcceptanceTester:
         require(me.get("role") == "warehouse_keeper", "/auth/me 角色不正确")
         agents = self._json_request("/agents")
         dashboard = self._json_request("/dashboard")
+        knowledge = self._json_request("/knowledge/status")
         require(health.get("ok") is True, "健康检查未返回 ok")
         require(health.get("architecture") == "multi_agent",
                 "在线服务不是多 Agent 架构")
         require(agents.get("count", 0) >= 6, "/agents 没有返回完整 Agent 注册表")
         require(dashboard.get("summary", {}).get("sku_count", 0) > 0,
                 "工作台没有 SKU 数据")
+        require(knowledge.get("documents", 0) >= 4, "知识库文档未加载")
         session_id = f"acceptance-{uuid.uuid4().hex[:10]}"
         chat = self._json_request("/chat", method="POST", body={
             "text": "查一下A仓的牛奶还有多少",

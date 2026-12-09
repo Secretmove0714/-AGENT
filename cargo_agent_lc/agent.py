@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 from langchain.agents import create_agent
 from langchain_core.messages import BaseMessage, ToolMessage
@@ -29,6 +30,7 @@ if __package__ in (None, ""):
 from . import config, nlu
 from .audit import AuditLog
 from .llm_factory import build_chat_model
+from .knowledge import KnowledgeBase
 from .memory import Session, SessionMemory
 from .models import Intent, ParsedIntent
 from .multi_agent import MultiAgentOrchestrator, build_resolution_tools
@@ -59,9 +61,10 @@ SYSTEM_PROMPT = """你是仓库货物管理系统的意图解析 Agent，负责�
 3. 写操作工具只生成操作提案，不会修改库存，禁止声称已经完成操作。
 4. 一次只调用一个工具，拿到结果即停止，不要连环调用或自行重试。
 5. 仓库编码固定为 WH-A / WH-B / WH-C；商品传 SKU 编码或名称均可。
-6. 查询使用 query_stock 或 stock_alert；写操作用 create_transfer / create_outbound / create_inbound / run_stocktake。
-7. 当意图和参数已经明确时，必须立即调用对应工具，不能只返回说明或帮助文本。
-8. 调拨/挪货/移库使用 create_transfer；发货/领用使用 create_outbound；收货/到货使用 create_inbound。"""
+6. 查询使用 query_stock 或 stock_alert；制度、流程、规则和操作说明使用 search_knowledge。
+7. 写操作用 create_transfer / create_outbound / create_inbound / run_stocktake。
+8. 当意图和参数已经明确时，必须立即调用对应工具，不能只返回说明或帮助文本。
+9. 调拨/挪货/移库使用 create_transfer；发货/领用使用 create_outbound；收货/到货使用 create_inbound。"""
 
 TOOL_PARAMS = {
     Intent.QUERY_STOCK: ("sku", "warehouse"),
@@ -70,6 +73,7 @@ TOOL_PARAMS = {
     Intent.OUTBOUND: ("sku", "warehouse", "qty", "batch"),
     Intent.INBOUND: ("sku", "warehouse", "qty", "batch", "exp_days"),
     Intent.STOCKTAKE: ("warehouse", "sku", "counted_qty"),
+    Intent.KNOWLEDGE: ("query", "top_k"),
 }
 
 
@@ -91,7 +95,8 @@ def _text_of(message: BaseMessage) -> str:
 class CargoAgentLC:
     def __init__(self, store: Store | None = None, model=_MODEL_UNSET,
                  audit_path: str | None = "data/audit.jsonl",
-                 snapshot_path: str | None = None):
+                 snapshot_path: str | None = None,
+                 knowledge: KnowledgeBase | None = None):
         self.store = store or Store(snapshot_path=snapshot_path)
         # 调用方显式传 model=None 表示禁用模型；省略参数才自动读取 .env 配置。
         self.model = build_chat_model() if model is _MODEL_UNSET else model
@@ -99,8 +104,12 @@ class CargoAgentLC:
         self.memory = SessionMemory()
         self.store.attach_memory(self.memory)  # 会话历史随快照持久化
         self.audit = AuditLog(audit_path)
+        knowledge_path = os.getenv("KNOWLEDGE_PATH")
+        self.knowledge = knowledge or KnowledgeBase(
+            knowledge_path or Path(__file__).resolve().parent.parent / "knowledge"
+        )
         self.multi_agent = MultiAgentOrchestrator(
-            self.store, self.gate, self.memory, self.audit
+            self.store, self.gate, self.memory, self.audit, self.knowledge
         )
 
     @property
@@ -258,9 +267,14 @@ class CargoAgentLC:
     def _ctx(self, session: Session, operator: str, role: str) -> ToolContext:
         return ToolContext(store=self.store, gate=self.gate, memory=self.memory,
                            audit=self.audit, operator=operator,
-                           session_id=session.session_id, role=role)
+                           session_id=session.session_id, role=role,
+                           knowledge=self.knowledge)
 
     def _invoke(self, ctx: ToolContext, intent: Intent, slots: dict) -> dict:
+        if intent is Intent.KNOWLEDGE:
+            return self.knowledge.retrieval_payload(
+                str(slots.get("query", "")), int(slots.get("top_k", 3))
+            )
         tool_name = TOOL_BY_INTENT[intent]
         lc_tool = next(t for t in build_tools(ctx) if t.name == tool_name)
         params = {k: slots[k] for k in TOOL_PARAMS.get(intent, ()) if slots.get(k) is not None}
@@ -296,6 +310,8 @@ class CargoAgentLC:
             body = self._fmt_stock(data)
         elif intent == Intent.ALERT.value:
             body = self._fmt_alert(data)
+        elif intent == Intent.KNOWLEDGE.value:
+            body = self._fmt_knowledge(data)
         elif intent == Intent.TRANSFER.value:
             body = self._fmt_transfer(payload, data)
         elif intent == Intent.OUTBOUND.value:
@@ -310,6 +326,22 @@ class CargoAgentLC:
         if warnings:
             body += "\n\n提示：\n" + "\n".join(f"  · {w}" for w in warnings)
         return body
+
+    @staticmethod
+    def _fmt_knowledge(data: dict) -> str:
+        results = data.get("results") or []
+        if not results:
+            return data.get("answer") or "知识库中没有检索到足够相关的内容。"
+        lines = ["知识库检索结果", ""]
+        for index, hit in enumerate(results[:3], 1):
+            lines.append(f"{index}. {hit['title']} · {hit['section']}")
+            lines.append(hit["text"].strip())
+            if index < min(3, len(results)):
+                lines.append("")
+        sources = data.get("sources") or []
+        if sources:
+            lines.extend(("", "来源：" + "、".join(sources)))
+        return "\n".join(lines)
 
     def _fmt_stock(self, data: dict) -> str:
         rows = data.get("rows") or []

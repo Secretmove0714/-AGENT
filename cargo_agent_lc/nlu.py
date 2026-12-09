@@ -21,6 +21,10 @@ from .store import Store
 
 # 顺序即优先级：先匹配更具体的意图
 INTENT_RULES: list[tuple[Intent, tuple[str, ...]]] = [
+    (Intent.KNOWLEDGE, ("知识库", "制度", "规范", "流程", "怎么处理", "如何处理",
+                        "如何操作", "怎么操作", "审批规则", "权限规则", "操作说明",
+                        "常见问题", "是什么", "什么规则", "怎么审批",
+                        "哪些审批", "审批要求", "审批条件")),
     (Intent.ALERT, ("预警", "临期", "快过期", "要过期", "缺货", "低库存", "安全库存", "补货")),
     (Intent.TRANSFER, ("调拨", "调到", "移到", "调往", "转运", "调过去", "移库",
                        "调货", "挪货", "挪到")),
@@ -46,6 +50,7 @@ REQUIRED_SLOTS = {
     Intent.OUTBOUND: ("sku", "warehouse", "qty"),
     Intent.INBOUND: ("sku", "warehouse", "qty"),
     Intent.STOCKTAKE: ("warehouse",),
+    Intent.KNOWLEDGE: ("query",),
     Intent.UNKNOWN: (),
 }
 
@@ -66,6 +71,9 @@ DATE_WORDS = {"今天": 0, "明天": 1, "明早": 1, "明日": 1, "后天": 2, "
 
 def _extract(text: str, store: Store, intent: Intent) -> dict:
     slots: dict = {}
+    if intent is Intent.KNOWLEDGE:
+        slots["query"] = text
+        slots["top_k"] = 3
     m = QTY_RE.search(text)
     if m:
         slots["qty"] = int(m.group(1))
