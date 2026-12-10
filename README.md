@@ -141,10 +141,20 @@ LLM_MODEL=deepseek-flash
 
 ### Web 登录与角色
 
-浏览器登录只输入密码，角色完全由服务器判断，页面不提供角色切换或管理员入口：
+登录页支持“登录”和“注册账号”两个页签。注册人员设置唯一昵称和密码，
+可选上传 JPG、PNG 或 WebP 头像（最大 2 MB）；注册成功后自动登录。
+昵称是登录账号。注册时可选择员工账号，或在持有审批人注册码时创建
+`supervisor` 审批人账号；请求体不能指定其他角色。
+登录页提供独立的“审批人注册”入口，也可直接访问
+<http://127.0.0.1:8000/register/approver>。
 
-- `EMPLOYEE_PASSWORD` 登录后显示“员工”，角色为 `warehouse_keeper`，不能审批。
-- `SUPERVISOR_PASSWORD` 登录后显示“主管”，角色为 `supervisor`，可以审批和驳回。
+- 个人账号密码使用随机盐和 PBKDF2-HMAC-SHA256 哈希后保存，不保存明文。
+- `USER_DB_PATH` 控制账号数据库，默认 `data/users.sqlite3`。
+- `AVATAR_DIR` 控制头像文件目录，默认 `data/avatars`。
+- `APPROVER_REGISTRATION_CODE` 是独立的审批人注册码；未配置时审批人自助注册
+  保持关闭，不再回退到主管密码。
+- 主管保留兼容登录：昵称填写“主管”，密码使用 `SUPERVISOR_PASSWORD`。
+- `EMPLOYEE_PASSWORD` 和两个旧角色密码继续供命令行/接口兼容，但不能从页面切换角色。
 - `SESSION_SECRET` 用于签名 Session Cookie，必须至少 32 个字符。
 
 在 `.env` 中设置：
@@ -152,18 +162,52 @@ LLM_MODEL=deepseek-flash
 ```dotenv
 EMPLOYEE_PASSWORD=设置员工密码
 SUPERVISOR_PASSWORD=设置主管密码
-SESSION_SECRET=设置至少32位随机字符串
+APPROVER_REGISTRATION_CODE=设置审批人注册码
+SESSION_SECRET=请设置至少32位随机字符串
+USER_DB_PATH=data/users.sqlite3
+AVATAR_DIR=data/avatars
 APP_ENV=development
 ```
 
 缺少任何认证配置时服务会拒绝启动，不会使用弱默认密码。登录成功后设置
-`cargo_session` Cookie，内容包含角色、创建时间和过期时间，不包含原始密码。
+`cargo_session` Cookie，内容包含账号 ID、昵称、角色、头像地址、创建时间和
+过期时间，不包含原始密码。
 Cookie 使用 `HttpOnly` 和 `SameSite=Lax`，默认有效期 8 小时；HTTPS 或
 `APP_ENV=production` 时自动启用 `Secure`。浏览器点击“退出登录”调用
-`POST /auth/logout` 并删除 Session。
+`POST /auth/logout`，服务端立即撤销当前令牌并删除 Cookie。
 
 所有业务页面和 API 都要求登录。写请求还要求 `Origin` 与当前站点同源。
 同一 IP 一分钟内连续失败 5 次后返回 HTTP 429，窗口过期后自动恢复。
+会话存储键包含服务端用户 ID，不同账号即使填写相同客户端会话名称也无法
+读取对方历史。页面同时设置 CSP、禁止嵌入、MIME 嗅探保护等安全响应头。
+
+### 后台控制与调用记录
+
+员工和主管登录后都可以从工作台点击“后台控制”，或直接访问
+<http://127.0.0.1:8000/admin>。页面展示：
+
+- 业务调用、工具调用、审批、登录、失败和审计事件数量。
+- 按日期统计的业务调用趋势，以及按账号统计的使用排行。
+- 登录、对话、风险检查、工具调用和审批等历史事件。
+- 注册账号、角色、注册时间以及是否上传头像。
+
+后台页只提供只读统计和 CSV 导出；库存写入与审批操作仍必须在工作台完成。
+服务重启后会继续读取 `AUDIT_PATH` 对应的审计文件，不会丢失此前调用记录。
+员工视图只返回个人调用和个人账号信息；主管视图才返回全量业务记录、账号目录
+和团队使用排行。申请人与审批人为同一账号时，审批和驳回都会被拒绝。
+
+### 系统架构与能力边界
+
+登录后可访问 <http://127.0.0.1:8000/system>。页面从实际 Agent 注册表、
+工具 Schema、RAG 状态和角色配置动态生成，展示：
+
+- Web、FastAPI、多 Agent 编排、风险控制、执行与数据层的完整链路。
+- 7 个 Agent 的职责、可调用工具、库存写权限和审批权限。
+- 库存查询、业务办理、盘点、审批、RAG 问答和调用审计等技能。
+- 员工/主管配额、库存写入规则、模型边界、Session 和审计边界。
+- 本地知识库来源、文档分块数及当前运行参数。
+
+该页面是只读说明页，不提供角色切换或绕过审批的操作入口。
 
 ## FastAPI 服务 + Web 前端
 
@@ -180,9 +224,16 @@ python run_server.py              # 默认 127.0.0.1:8000；--port/--host/--relo
 | 接口 | 方法 | 说明 |
 |---|---|---|
 | `/login` | GET | 登录页面；已有 Session 时跳转工作台 |
-| `/auth/login` | POST | 只接收密码，按服务器配置确定角色 |
-| `/auth/me` | GET | 返回当前 Session 角色与过期时间 |
+| `/register/approver` | GET | 审批人注册入口，跳转到注册页并选中审批人 |
+| `/auth/register` | POST | 昵称、密码和可选头像注册；审批人需注册码 |
+| `/auth/login` | POST | 使用昵称和密码登录个人账号 |
+| `/auth/me` | GET | 返回当前账号昵称、头像、角色与过期时间 |
 | `/auth/logout` | POST | 注销 Session 并跳转登录页 |
+| `/avatars/{user_id}` | GET | 当前登录用户读取自己的头像 |
+| `/admin` | GET | 员工与主管的调用记录和使用统计页面 |
+| `/admin/overview` | GET | 后台统计、账号列表与历史审计事件 JSON |
+| `/system` | GET | 项目框架、Agent 能力、工具和边界展示页面 |
+| `/system/overview` | GET | 动态生成架构、能力与边界数据 |
 | `/chat` | POST | 主入口：自然语言 → 意图 → 闸门 → 工具 → 回复 |
 | `/approve` `/reject` | POST | 审批通过 / 驳回工单 |
 | `/stock` | GET | 库存快照（可按 sku / warehouse 过滤） |

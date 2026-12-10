@@ -13,5 +13,8 @@ __pycache__/
 *.bundle
 data/*.jsonl
 data/snapshot*.json
+data/users.sqlite3
+data/users.sqlite3-*
+data/avatars/
 work/
 data/*.jsonl

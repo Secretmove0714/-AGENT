@@ -160,6 +160,8 @@ class MultiAgentOutcome:
 
 
 class TraceRecorder:
+    MAX_EVENTS = 8
+
     def __init__(self, audit: AuditLog):
         self.audit = audit
         self.trace_id = f"T{uuid.uuid4().hex[:12].upper()}"
@@ -167,6 +169,13 @@ class TraceRecorder:
 
     def add(self, agent: str, action: str, status: str,
             *, from_agent: str | None = None, detail: str = "") -> None:
+        if len(self.events) >= self.MAX_EVENTS:
+            self.audit.write(
+                "agent_budget_exceeded",
+                trace_id=self.trace_id,
+                limit=self.MAX_EVENTS,
+            )
+            raise RuntimeError("Agent 调用预算已耗尽，请求已终止")
         event = {
             "seq": len(self.events) + 1,
             "trace_id": self.trace_id,

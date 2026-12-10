@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from cargo_agent_lc import config
 from cargo_agent_lc.audit import AuditLog
 from cargo_agent_lc.memory import SessionMemory
+from cargo_agent_lc.multi_agent import TraceRecorder
 from cargo_agent_lc.store import Store
 
 ORIGIN_HEADERS = {"Origin": "http://testserver"}
@@ -175,6 +176,30 @@ class TestConcurrency(unittest.TestCase):
             self.assertEqual(len(log.tail), 100)
             lines = path.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(len(lines), 100)  # 文件行数 = 事件数，无交错损坏
+
+    def test_audit_recent_reads_persisted_history_after_restart(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "audit.jsonl"
+            first = AuditLog(path, keep=5)
+            first.write("nlu", operator="员工甲", text="查库存")
+            first.write("tool_call", operator="员工甲", tool="query_stock")
+
+            restarted = AuditLog(path, keep=5)
+            events = restarted.recent(10)
+            self.assertEqual([event["event"] for event in events], ["nlu", "tool_call"])
+            self.assertEqual(events[0]["operator"], "员工甲")
+
+    def test_agent_trace_has_hard_event_budget(self):
+        audit = AuditLog(None)
+        recorder = TraceRecorder(audit)
+        for index in range(recorder.MAX_EVENTS):
+            recorder.add("agent", "step", "ok", detail=str(index))
+        with self.assertRaises(RuntimeError):
+            recorder.add("agent", "overflow", "error")
+        self.assertEqual(
+            audit.recent(20)[-1]["event"],
+            "agent_budget_exceeded",
+        )
 
     def test_concurrent_transfers_consistent(self):
         """并发调拨后总账守恒（store 锁的正确性回归）。"""

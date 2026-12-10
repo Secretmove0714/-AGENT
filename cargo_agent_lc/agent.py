@@ -119,11 +119,19 @@ class CargoAgentLC:
 
     # ================================================================== 主入口
     def handle(self, text: str, session_id: str = "default", operator: str = "u1001",
-               role: str = config.DEFAULT_ROLE) -> dict:
+               role: str = config.DEFAULT_ROLE,
+               operator_id: str | None = None) -> dict:
         session = self.memory.get(session_id)
         parsed = self._continue_pending(session, nlu.parse(text, self.store))
-        self.audit.write("nlu", session=session_id, operator=operator, text=text,
-                         parsed=parsed.as_dict())
+        self.audit.write(
+            "nlu",
+            session=session_id,
+            operator=operator,
+            operator_id=operator_id,
+            role=role,
+            text=text,
+            parsed=parsed.as_dict(),
+        )
 
         if self.model is None and (parsed.intent is Intent.UNKNOWN or parsed.missing):
             if parsed.missing:
@@ -135,13 +143,18 @@ class CargoAgentLC:
             )
 
         if parsed.intent is Intent.UNKNOWN or parsed.missing:
-            return self._run_agent(parsed, session, text, operator, role)
-        return self._run_rule(parsed, session, text, operator, role)
+            return self._run_agent(
+                parsed, session, text, operator, role, operator_id
+            )
+        return self._run_rule(
+            parsed, session, text, operator, role, operator_id
+        )
 
     # ================================================================== 快路径：规则路由直调工具
     def _run_rule(self, parsed: ParsedIntent, session: Session, text: str,
-                  operator: str, role: str) -> dict:
-        ctx = self._ctx(session, operator, role)
+                  operator: str, role: str,
+                  operator_id: str | None = None) -> dict:
+        ctx = self._ctx(session, operator, role, operator_id)
         outcome = self.multi_agent.run_parsed(
             parsed, session, text, operator, role, ctx, self._invoke
         )
@@ -152,13 +165,17 @@ class CargoAgentLC:
 
     # ================================================================== 慢路径：LangChain agent 图
     def _run_agent(self, parsed: ParsedIntent, session: Session, text: str,
-                   operator: str, role: str) -> dict:
-        ctx = self._ctx(session, operator, role)
+                   operator: str, role: str,
+                   operator_id: str | None = None) -> dict:
+        ctx = self._ctx(session, operator, role, operator_id)
         try:
             graph = create_agent(
                 self.model, build_resolution_tools(ctx), system_prompt=SYSTEM_PROMPT
             )
-            result = graph.invoke({"messages": [("user", text)]})
+            result = graph.invoke(
+                {"messages": [("user", text)]},
+                config={"recursion_limit": 8},
+            )
         except Exception as exc:  # 模型网关挂了不能拖垮业务，降级回规则行为
             self.audit.write("agent_error", session=session.session_id,
                              error=f"{type(exc).__name__}: {exc}")
@@ -195,7 +212,8 @@ class CargoAgentLC:
 
     # ================================================================== 审批
     def approve(self, ticket_id: str, approver: str = "manager",
-                role: str = "supervisor") -> dict:
+                role: str = "supervisor",
+                approver_id: str | None = None) -> dict:
         ticket = self.store.get_ticket(ticket_id)
         if not ticket:
             return {"status": "error", "reply": f"工单 {ticket_id} 不存在", "ticket_id": ticket_id}
@@ -205,18 +223,29 @@ class CargoAgentLC:
                     "ticket_id": ticket_id}
         if not RiskGate.can_approve(role):
             return {"status": "error", "reply": f"角色 {role} 无审批权限", "ticket_id": ticket_id}
+        info = ticket["payload"]
+        requester_id = info.get("operator_id")
+        requester_name = info.get("operator")
+        if (
+            (approver_id and requester_id and approver_id == requester_id)
+            or (requester_name and requester_name == approver)
+        ):
+            return {
+                "status": "forbidden",
+                "reply": "申请人不能审批自己的工单",
+                "ticket_id": ticket_id,
+            }
         if not self.store.transition_ticket(ticket_id, from_status="pending",
                                             to_status="processing", approver=approver):
             return {"status": "error",
                     "reply": f"工单 {ticket_id} 已被其他审批人处理",
                     "ticket_id": ticket_id}
 
-        info = ticket["payload"]
         intent = Intent(info["intent"])
         slots = dict(info["slots"])
         session = self.memory.get(info["session_id"])
 
-        ctx = self._ctx(session, approver, "admin")
+        ctx = self._ctx(session, approver, "admin", approver_id)
         outcome = self.multi_agent.execute_approved_ticket(
             ticket_id, intent, slots, session,
             operator=info.get("operator", approver),
@@ -237,15 +266,22 @@ class CargoAgentLC:
                        else "failed"),
             approver=approver,
         )
-        self.audit.write("approval_done", ticket=ticket_id, approver=approver,
-                         status=result["status"])
+        self.audit.write(
+            "approval_done",
+            ticket=ticket_id,
+            approver=approver,
+            operator_id=approver_id,
+            role=role,
+            status=result["status"],
+        )
         result["ticket_id"] = ticket_id
         result["reply"] = f"[审批通过 · {approver}] " + result["reply"]
         session.pending_ticket = None
         return result
 
     def reject_ticket(self, ticket_id: str, approver: str = "manager",
-                     role: str = "supervisor") -> dict:
+                     role: str = "supervisor",
+                     approver_id: str | None = None) -> dict:
         ticket = self.store.get_ticket(ticket_id)
         if not ticket:
             return {"status": "error", "ticket_id": ticket_id,
@@ -256,17 +292,37 @@ class CargoAgentLC:
         if not RiskGate.can_approve(role):
             return {"status": "error", "ticket_id": ticket_id,
                     "reply": f"角色 {role} 无审批权限"}
+        info = ticket["payload"]
+        requester_id = info.get("operator_id")
+        requester_name = info.get("operator")
+        if (
+            (approver_id and requester_id and approver_id == requester_id)
+            or (requester_name and requester_name == approver)
+        ):
+            return {
+                "status": "forbidden",
+                "ticket_id": ticket_id,
+                "reply": "申请人不能审批自己的工单",
+            }
         if not self.store.close_ticket(ticket_id, "rejected", approver):
             return {"status": "error", "ticket_id": ticket_id,
                     "reply": f"工单 {ticket_id} 已被其他审批人处理"}
-        self.audit.write("approval_rejected", ticket=ticket_id, approver=approver)
+        self.audit.write(
+            "approval_rejected",
+            ticket=ticket_id,
+            approver=approver,
+            operator_id=approver_id,
+            role=role,
+        )
         return {"status": "rejected", "ticket_id": ticket_id,
                 "reply": f"工单 {ticket_id} 已驳回"}
 
     # ================================================================== 工具调用
-    def _ctx(self, session: Session, operator: str, role: str) -> ToolContext:
+    def _ctx(self, session: Session, operator: str, role: str,
+             operator_id: str | None = None) -> ToolContext:
         return ToolContext(store=self.store, gate=self.gate, memory=self.memory,
                            audit=self.audit, operator=operator,
+                           operator_id=operator_id,
                            session_id=session.session_id, role=role,
                            knowledge=self.knowledge)
 

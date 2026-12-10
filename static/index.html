@@ -77,6 +77,15 @@
     font-size: 12px; font-weight: 650;
   }
   .role-badge.supervisor { color: var(--ok); background: var(--ok-soft); }
+  .user-avatar, .user-avatar-fallback {
+    width: 22px; height: 22px; border-radius: 50%;
+    flex: 0 0 22px; object-fit: cover;
+  }
+  .user-avatar-fallback {
+    display: grid; place-items: center;
+    color: #fff; background: linear-gradient(145deg, #175cd3, #3b82f6);
+    font-size: 11px; font-weight: 800;
+  }
   select, input {
     color: var(--text);
     border: 1px solid var(--border);
@@ -89,8 +98,9 @@
   select { padding: 8px 28px 8px 10px; }
   #session { width: 112px; padding: 8px 10px; }
   .icon-button, .soft-button {
+    display: inline-flex; align-items: center; justify-content: center;
     border: 1px solid var(--border); background: var(--panel); color: var(--text);
-    border-radius: 9px; padding: 8px 11px; font-size: 12px;
+    border-radius: 9px; padding: 8px 11px; font-size: 12px; text-decoration: none;
   }
   .icon-button:hover, .soft-button:hover { border-color: #b8c5d6; background: #fbfcfe; }
 
@@ -267,11 +277,17 @@
     <span id="model-badge">正在连接服务…</span>
   </div>
   <div class="header-controls">
-    <span class="role-badge" id="role-badge">身份校验中…</span>
+    <span class="role-badge" id="role-badge">
+      <img class="user-avatar" id="user-avatar" alt="账户头像" hidden>
+      <span class="user-avatar-fallback" id="user-avatar-fallback" aria-hidden="true">员</span>
+      <span id="user-label">身份校验中…</span>
+    </span>
     <label class="field" for="session">
       会话
       <input id="session" value="web-1" title="会话 ID" autocomplete="off">
     </label>
+    <a class="icon-button" href="/system" title="查看系统架构、Agent 能力和边界">系统架构</a>
+    <a class="icon-button" href="/admin" title="查看调用记录与使用统计">后台控制</a>
     <button class="icon-button" id="new-session" title="创建新会话">＋ 新会话</button>
     <button class="icon-button" id="logout">退出登录</button>
   </div>
@@ -748,12 +764,34 @@ async function loadAuth() {
   try {
     currentUser = await api("/auth/me");
     const badge = $("role-badge");
-    badge.textContent = currentUser.display_name || "员工";
+    const roleLabel = currentUser.role_display_name || "员工";
+    $("user-label").textContent = currentUser.nickname
+      ? `${currentUser.nickname} · ${roleLabel}`
+      : roleLabel;
+    const fallback = $("user-avatar-fallback");
+    fallback.textContent = (currentUser.display_name || roleLabel).slice(0, 1);
+    const avatar = $("user-avatar");
+    if (currentUser.avatar_url) {
+      avatar.src = currentUser.avatar_url;
+      avatar.onload = () => {
+        avatar.hidden = false;
+        fallback.hidden = true;
+      };
+      avatar.onerror = () => {
+        avatar.hidden = true;
+        fallback.hidden = false;
+      };
+    } else {
+      avatar.hidden = true;
+      fallback.hidden = false;
+    }
     badge.classList.toggle("supervisor", Boolean(currentUser.can_approve));
     return true;
   } catch (error) {
     if (!String(error.message).includes("登录已失效")) {
-      $("role-badge").textContent = "身份获取失败";
+      $("user-label").textContent = "身份获取失败";
+      $("user-avatar").hidden = true;
+      $("user-avatar-fallback").hidden = true;
     }
     return false;
   }

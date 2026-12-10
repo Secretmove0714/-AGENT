@@ -39,4 +39,25 @@ class AuditLog:
         return event
 
     def recent(self, limit: int = 20) -> list[dict]:
-        return list(self.tail)[-limit:]
+        if limit <= 0:
+            return []
+        with self._lock:
+            if not self.path or not self.path.exists():
+                return list(self.tail)[-limit:]
+            try:
+                events = deque(maxlen=limit)
+                with self.path.open("rb") as fh:
+                    fh.seek(0, 2)
+                    size = fh.tell()
+                    fh.seek(max(0, size - 1_000_000))
+                    payload = fh.read()
+                for raw_line in payload.splitlines():
+                    try:
+                        value = json.loads(raw_line.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(value, dict):
+                        events.append(value)
+                return list(events)
+            except OSError:
+                return list(self.tail)[-limit:]

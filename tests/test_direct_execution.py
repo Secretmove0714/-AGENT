@@ -20,7 +20,7 @@ PACKAGE = ROOT / "cargo_agent_lc"
 MODULES = ["__init__.py", "agent.py", "app.py", "audit.py", "config.py", "console.py",
            "auth.py", "knowledge.py", "llm_factory.py", "memory.py", "models.py",
            "multi_agent.py", "nlu.py",
-           "pg_store.py", "risk.py", "store.py", "tools.py"]
+           "pg_store.py", "risk.py", "store.py", "tools.py", "user_store.py"]
 
 
 def _run(module: str, cwd: Path, *, encoding: str | None = None) -> subprocess.CompletedProcess[bytes]:

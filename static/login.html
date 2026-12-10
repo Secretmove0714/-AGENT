@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>登录 · 货物管理 Agent</title>
+<title>登录或注册 · 货物管理 Agent</title>
 <style>
   :root {
     --bg: #eef2f7;
@@ -13,9 +13,10 @@
     --text: #172033;
     --muted: #667085;
     --accent: #175cd3;
+    --accent-strong: #1249a7;
     --danger: #b42318;
     --danger-soft: #feeceb;
-    --shadow: 0 22px 60px rgba(34, 52, 84, .14);
+    --shadow: 0 24px 70px rgba(34, 52, 84, .16);
   }
   * { box-sizing: border-box; }
   html, body { min-height: 100%; margin: 0; }
@@ -27,13 +28,13 @@
     padding: 24px;
     color: var(--text);
     background:
-      radial-gradient(circle at 12% 8%, rgba(23, 92, 211, .14), transparent 30rem),
+      radial-gradient(circle at 12% 8%, rgba(23, 92, 211, .15), transparent 30rem),
       linear-gradient(155deg, #f8fbff 0, var(--bg) 62%, #e8eef7 100%);
     font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
   }
   .login-card {
-    width: min(430px, 100%);
-    padding: 34px;
+    width: min(480px, 100%);
+    padding: 32px;
     border: 1px solid rgba(223, 230, 239, .95);
     border-radius: 22px;
     background: var(--panel);
@@ -41,43 +42,78 @@
   }
   .brand { display: flex; align-items: center; gap: 13px; }
   .brand-mark {
-    width: 44px; height: 44px;
+    width: 46px; height: 46px;
     display: grid; place-items: center;
     border-radius: 14px;
-    color: #fff; font-size: 19px; font-weight: 800;
+    color: #fff; font-size: 20px; font-weight: 800;
     background: linear-gradient(145deg, #175cd3, #3b82f6);
     box-shadow: 0 9px 22px rgba(23, 92, 211, .25);
   }
   .brand h1 { margin: 0; font-size: 20px; font-weight: 750; }
   .brand p { margin: 4px 0 0; font-size: 12px; color: var(--muted); }
-  .intro {
-    margin: 25px 0 18px;
+  .tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+    margin: 24px 0 20px;
+    padding: 5px;
+    border-radius: 12px;
+    background: var(--panel-soft);
+    border: 1px solid var(--border);
+  }
+  .tab {
+    height: 38px;
+    border: 0;
+    border-radius: 9px;
+    color: var(--muted);
+    background: transparent;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .tab.active {
+    color: var(--accent);
+    background: #fff;
+    box-shadow: 0 3px 12px rgba(34, 52, 84, .09);
+  }
+  .panel[hidden] { display: none; }
+  .panel-intro {
+    margin: 0 0 15px;
     color: var(--muted);
     font-size: 13px;
     line-height: 1.7;
   }
   form { display: flex; flex-direction: column; gap: 12px; }
-  .password-wrap { position: relative; }
-  #password {
+  .field-label {
+    display: block;
+    margin: 0 0 -6px 2px;
+    color: #475467;
+    font-size: 12px;
+    font-weight: 650;
+  }
+  .input-wrap { position: relative; }
+  .text-input {
     width: 100%;
-    height: 50px;
-    padding: 0 74px 0 15px;
+    height: 48px;
+    padding: 0 14px;
     border: 1px solid var(--border);
     border-radius: 11px;
     background: var(--panel);
     color: var(--text);
     font: inherit;
-    font-size: 15px;
+    font-size: 14px;
     outline: none;
     transition: border-color .15s, box-shadow .15s;
   }
-  #password:focus {
+  .text-input.with-toggle { padding-right: 70px; }
+  .text-input:focus {
     border-color: var(--accent);
     box-shadow: 0 0 0 4px rgba(23, 92, 211, .11);
   }
-  #toggle-password {
+  .toggle-password {
     position: absolute;
-    top: 50%; right: 9px;
+    top: 50%; right: 8px;
     transform: translateY(-50%);
     border: 0;
     background: transparent;
@@ -87,13 +123,13 @@
     font-size: 12px;
     cursor: pointer;
   }
-  #caps-hint {
+  .caps-hint {
     display: none;
-    margin-top: -4px;
+    margin-top: -5px;
     color: #b54708;
     font-size: 12px;
   }
-  #error-message {
+  .error-message {
     display: none;
     padding: 10px 12px;
     border-radius: 9px;
@@ -102,7 +138,7 @@
     font-size: 12px;
     line-height: 1.5;
   }
-  #login-button {
+  .primary-button {
     height: 48px;
     border: 0;
     border-radius: 11px;
@@ -114,11 +150,73 @@
     cursor: pointer;
     transition: background .15s, opacity .15s;
   }
-  #login-button:hover:not(:disabled) { background: #1249a7; }
-  #login-button:disabled { opacity: .6; cursor: wait; }
+  .primary-button:hover:not(:disabled) { background: var(--accent-strong); }
+  .primary-button:disabled { opacity: .6; cursor: wait; }
+  .register-entry {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .register-entry button {
+    padding: 4px;
+    border: 0;
+    color: var(--accent);
+    background: transparent;
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .register-entry button:hover { text-decoration: underline; }
+  .avatar-editor {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 13px;
+    border: 1px dashed #b9c6d8;
+    border-radius: 12px;
+    background: var(--panel-soft);
+  }
+  .avatar-preview {
+    width: 56px; height: 56px;
+    flex: 0 0 56px;
+    display: grid; place-items: center;
+    overflow: hidden;
+    border-radius: 50%;
+    color: #fff;
+    background: linear-gradient(145deg, #175cd3, #3b82f6);
+    font-size: 20px;
+    font-weight: 800;
+  }
+  .avatar-preview img {
+    width: 100%; height: 100%; object-fit: cover;
+  }
+  .avatar-copy { min-width: 0; }
+  .avatar-pick {
+    display: inline-flex;
+    padding: 7px 11px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--accent);
+    background: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .avatar-pick input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .avatar-help {
+    margin: 5px 0 0;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.45;
+  }
   .secure-note {
     margin-top: 18px;
-    padding-top: 16px;
+    padding-top: 15px;
     border-top: 1px solid var(--border);
     color: var(--muted);
     font-size: 11px;
@@ -126,8 +224,8 @@
     text-align: center;
   }
   @media (max-width: 520px) {
-    body { padding: 14px; align-items: start; padding-top: 12vh; }
-    .login-card { padding: 26px 22px; border-radius: 18px; }
+    body { padding: 14px; align-items: start; padding-top: 7vh; }
+    .login-card { padding: 25px 21px; border-radius: 18px; }
   }
 </style>
 </head>
@@ -140,75 +238,266 @@
       <p>库存 · 风险 · 审批一体化</p>
     </div>
   </div>
-  <p class="intro">请输入登录密码。</p>
-  <form id="login-form" novalidate>
-    <div class="password-wrap">
-      <label for="password" hidden>密码</label>
-      <input id="password" name="password" type="password"
-             placeholder="请输入密码" autocomplete="current-password" autofocus>
-      <button id="toggle-password" type="button" aria-controls="password">显示</button>
+
+  <div class="tabs" role="tablist" aria-label="账户操作">
+    <button class="tab active" id="login-tab" type="button" role="tab"
+            aria-selected="true" aria-controls="login-panel">登录</button>
+    <button class="tab" id="register-tab" type="button" role="tab"
+            aria-selected="false" aria-controls="register-panel">注册账号</button>
+  </div>
+
+  <section class="panel" id="login-panel" role="tabpanel" aria-labelledby="login-tab">
+    <p class="panel-intro">使用昵称和密码登录仓储工作台。</p>
+    <form id="login-form" novalidate>
+      <label class="field-label" for="login-nickname">昵称</label>
+      <input class="text-input" id="login-nickname" name="nickname" type="text"
+             maxlength="24" placeholder="请输入账号昵称" autocomplete="username" autofocus>
+
+      <label class="field-label" for="login-password">密码</label>
+      <div class="input-wrap">
+        <input class="text-input with-toggle" id="login-password" name="password"
+               type="password" maxlength="128" placeholder="请输入密码"
+               autocomplete="current-password">
+        <button class="toggle-password" type="button" data-toggle-for="login-password">显示</button>
+      </div>
+      <div class="caps-hint" id="login-caps" role="status">Caps Lock 已开启</div>
+      <div class="error-message" id="login-error" role="alert" aria-live="polite"></div>
+      <button class="primary-button" id="login-button" type="submit">登录</button>
+    </form>
+    <div class="register-entry">
+      <span>还没有账号？</span>
+      <button id="register-employee-link" type="button">注册员工</button>
+      <span>或</span>
+      <button id="register-approver-link" type="button">审批人注册</button>
     </div>
-    <div id="caps-hint" role="status">Caps Lock 已开启</div>
-    <div id="error-message" role="alert" aria-live="polite"></div>
-    <button id="login-button" type="submit">登录</button>
-  </form>
-  <div class="secure-note">登录身份由服务器安全校验</div>
+  </section>
+
+  <section class="panel" id="register-panel" role="tabpanel" aria-labelledby="register-tab" hidden>
+    <p class="panel-intro">创建个人账号，昵称将作为登录账号。审批人账号需要注册码。</p>
+    <form id="register-form" novalidate>
+      <div class="avatar-editor">
+        <div class="avatar-preview" id="avatar-preview">货</div>
+        <div class="avatar-copy">
+          <label class="avatar-pick" for="avatar">
+            选择头像
+            <input id="avatar" name="avatar" type="file"
+                   accept="image/jpeg,image/png,image/webp">
+          </label>
+          <p class="avatar-help">可选，支持 JPG、PNG、WebP，最大 2 MB</p>
+        </div>
+      </div>
+
+      <label class="field-label" for="register-role">账号类型</label>
+      <select class="text-input" id="register-role" name="role">
+        <option value="warehouse_keeper">员工：查询库存并发起业务</option>
+        <option value="supervisor">审批人：可审批和驳回工单</option>
+      </select>
+
+      <div id="approver-code-wrap" hidden>
+        <label class="field-label" for="approver-code">审批人注册码</label>
+        <div class="input-wrap">
+          <input class="text-input with-toggle" id="approver-code" name="approver_code"
+                 type="password" maxlength="128" placeholder="请向主管获取注册码"
+                 autocomplete="off">
+          <button class="toggle-password" type="button" data-toggle-for="approver-code">显示</button>
+        </div>
+      </div>
+
+      <label class="field-label" for="register-nickname">昵称</label>
+      <input class="text-input" id="register-nickname" name="nickname" type="text"
+             minlength="2" maxlength="24" placeholder="2-24 个字符"
+             autocomplete="username">
+
+      <label class="field-label" for="register-password">设置密码</label>
+      <div class="input-wrap">
+        <input class="text-input with-toggle" id="register-password" name="password"
+               type="password" minlength="8" maxlength="128"
+               placeholder="至少 8 个字符" autocomplete="new-password">
+        <button class="toggle-password" type="button" data-toggle-for="register-password">显示</button>
+      </div>
+      <div class="caps-hint" id="register-caps" role="status">Caps Lock 已开启</div>
+
+      <label class="field-label" for="register-confirm">确认密码</label>
+      <input class="text-input" id="register-confirm" name="confirm"
+             type="password" minlength="8" maxlength="128"
+             placeholder="再次输入密码" autocomplete="new-password">
+
+      <div class="error-message" id="register-error" role="alert" aria-live="polite"></div>
+      <button class="primary-button" id="register-button" type="submit">注册并登录</button>
+    </form>
+  </section>
+
+  <div class="secure-note">密码将加盐哈希保存 · 登录身份由服务器安全校验</div>
 </main>
+
 <script>
-const form = document.getElementById("login-form");
-const password = document.getElementById("password");
-const toggle = document.getElementById("toggle-password");
-const button = document.getElementById("login-button");
-const errorMessage = document.getElementById("error-message");
-const capsHint = document.getElementById("caps-hint");
-let submitting = false;
+const loginTab = document.getElementById("login-tab");
+const registerTab = document.getElementById("register-tab");
+const loginPanel = document.getElementById("login-panel");
+const registerPanel = document.getElementById("register-panel");
+const loginForm = document.getElementById("login-form");
+const registerForm = document.getElementById("register-form");
+const loginButton = document.getElementById("login-button");
+const registerButton = document.getElementById("register-button");
+const registerEmployeeLink = document.getElementById("register-employee-link");
+const registerApproverLink = document.getElementById("register-approver-link");
+const loginError = document.getElementById("login-error");
+const registerError = document.getElementById("register-error");
+const registerRole = document.getElementById("register-role");
+const approverCodeWrap = document.getElementById("approver-code-wrap");
+const approverCode = document.getElementById("approver-code");
+const avatarInput = document.getElementById("avatar");
+const avatarPreview = document.getElementById("avatar-preview");
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 
-function showError(message) {
-  errorMessage.textContent = message;
-  errorMessage.style.display = "block";
+function showError(element, message) {
+  element.textContent = message;
+  element.style.display = "block";
 }
 
-function clearError() {
-  errorMessage.textContent = "";
-  errorMessage.style.display = "none";
+function clearError(element) {
+  element.textContent = "";
+  element.style.display = "none";
 }
 
-function updateCapsLock(event) {
-  if (typeof event.getModifierState !== "function") return;
-  capsHint.style.display = event.getModifierState("CapsLock") ? "block" : "none";
+function activateTab(registerMode) {
+  loginTab.classList.toggle("active", !registerMode);
+  registerTab.classList.toggle("active", registerMode);
+  loginTab.setAttribute("aria-selected", String(!registerMode));
+  registerTab.setAttribute("aria-selected", String(registerMode));
+  loginPanel.hidden = registerMode;
+  registerPanel.hidden = !registerMode;
+  clearError(loginError);
+  clearError(registerError);
+  requestAnimationFrame(() => {
+    const target = registerMode
+      ? document.getElementById("register-nickname")
+      : document.getElementById("login-nickname");
+    target.focus();
+  });
 }
 
-toggle.addEventListener("click", () => {
-  const showing = password.type === "text";
-  password.type = showing ? "password" : "text";
-  toggle.textContent = showing ? "显示" : "隐藏";
-  toggle.setAttribute("aria-label", showing ? "显示密码" : "隐藏密码");
-  password.focus();
+loginTab.addEventListener("click", () => activateTab(false));
+registerTab.addEventListener("click", () => activateTab(true));
+
+document.querySelectorAll("[data-toggle-for]").forEach((button) => {
+  button.addEventListener("click", () => {
+    const input = document.getElementById(button.dataset.toggleFor);
+    const showing = input.type === "text";
+    input.type = showing ? "password" : "text";
+    button.textContent = showing ? "显示" : "隐藏";
+    button.setAttribute("aria-label", showing ? "显示密码" : "隐藏密码");
+    input.focus();
+  });
 });
 
-password.addEventListener("keydown", updateCapsLock);
-password.addEventListener("keyup", updateCapsLock);
-password.addEventListener("input", clearError);
+function bindCapsLock(input, hint) {
+  const update = (event) => {
+    if (typeof event.getModifierState === "function") {
+      hint.style.display = event.getModifierState("CapsLock") ? "block" : "none";
+    }
+  };
+  input.addEventListener("keydown", update);
+  input.addEventListener("keyup", update);
+}
 
-form.addEventListener("submit", async (event) => {
+bindCapsLock(
+  document.getElementById("login-password"),
+  document.getElementById("login-caps")
+);
+bindCapsLock(
+  document.getElementById("register-password"),
+  document.getElementById("register-caps")
+);
+
+document.getElementById("login-nickname").addEventListener("input", () => clearError(loginError));
+document.getElementById("login-password").addEventListener("input", () => clearError(loginError));
+registerForm.addEventListener("input", () => clearError(registerError));
+
+function updateRoleFields() {
+  const isApprover = registerRole.value === "supervisor";
+  approverCodeWrap.hidden = !isApprover;
+  if (!isApprover) approverCode.value = "";
+  clearError(registerError);
+}
+
+registerRole.addEventListener("change", updateRoleFields);
+
+function openRegistration(role) {
+  registerRole.value = role;
+  updateRoleFields();
+  activateTab(true);
+  requestAnimationFrame(() => {
+    const target = role === "supervisor"
+      ? approverCode
+      : document.getElementById("register-nickname");
+    target.focus();
+  });
+}
+
+registerEmployeeLink.addEventListener("click", () => openRegistration("warehouse_keeper"));
+registerApproverLink.addEventListener("click", () => openRegistration("supervisor"));
+
+avatarInput.addEventListener("change", () => {
+  clearError(registerError);
+  avatarPreview.replaceChildren("货");
+  const file = avatarInput.files[0];
+  if (!file) return;
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
+    showError(registerError, "头像仅支持 JPG、PNG 或 WebP");
+    avatarInput.value = "";
+    return;
+  }
+  if (file.size > MAX_AVATAR_BYTES) {
+    showError(registerError, "头像文件不能超过 2 MB");
+    avatarInput.value = "";
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const image = document.createElement("img");
+    image.src = String(reader.result);
+    image.alt = "头像预览";
+    avatarPreview.replaceChildren(image);
+  };
+  reader.onerror = () => showError(registerError, "无法读取头像，请重新选择");
+  reader.readAsDataURL(file);
+});
+
+async function readDataUrl(file) {
+  if (!file) return null;
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("无法读取头像，请重新选择"));
+    reader.readAsDataURL(file);
+  });
+}
+
+loginForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (submitting) return;
-  clearError();
-  const value = password.value;
-  if (!value) {
-    showError("请输入密码");
-    password.focus();
+  if (loginButton.disabled) return;
+  clearError(loginError);
+  const nickname = document.getElementById("login-nickname").value.trim();
+  const password = document.getElementById("login-password").value;
+  if (!nickname) {
+    showError(loginError, "请输入昵称");
+    document.getElementById("login-nickname").focus();
+    return;
+  }
+  if (!password) {
+    showError(loginError, "请输入密码");
+    document.getElementById("login-password").focus();
     return;
   }
 
-  submitting = true;
-  button.disabled = true;
-  button.textContent = "登录中…";
+  loginButton.disabled = true;
+  loginButton.textContent = "登录中…";
   try {
     const response = await fetch("/auth/login", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({password: value})
+      body: JSON.stringify({nickname, password})
     });
     const data = await response.json().catch(() => ({}));
     if (response.ok && data.status === "ok") {
@@ -216,23 +505,94 @@ form.addEventListener("submit", async (event) => {
       return;
     }
     if (response.status === 401) {
-      showError("密码错误，请重试");
+      showError(loginError, "账号或密码错误，请重试");
     } else if (response.status === 429) {
-      showError("尝试次数过多，请稍后再试");
+      showError(loginError, "尝试次数过多，请稍后再试");
     } else {
-      showError("登录失败，请稍后重试");
+      showError(loginError, data.reply || "登录失败，请稍后重试");
     }
-    password.select();
+    document.getElementById("login-password").select();
   } catch {
-    showError("网络异常，请稍后重试");
+    showError(loginError, "网络异常，请稍后重试");
   } finally {
-    submitting = false;
-    button.disabled = false;
-    button.textContent = "登录";
+    loginButton.disabled = false;
+    loginButton.textContent = "登录";
   }
 });
 
-window.addEventListener("load", () => password.focus());
+registerForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (registerButton.disabled) return;
+  clearError(registerError);
+  const nickname = document.getElementById("register-nickname").value.trim();
+  const password = document.getElementById("register-password").value;
+  const confirm = document.getElementById("register-confirm").value;
+  const role = registerRole.value;
+  const approverRegistrationCode = approverCode.value;
+  if (nickname.length < 2 || nickname.length > 24) {
+    showError(registerError, "昵称长度应为 2-24 个字符");
+    document.getElementById("register-nickname").focus();
+    return;
+  }
+  if (password.length < 8) {
+    showError(registerError, "密码至少需要 8 个字符");
+    document.getElementById("register-password").focus();
+    return;
+  }
+  if (password !== confirm) {
+    showError(registerError, "两次输入的密码不一致");
+    document.getElementById("register-confirm").focus();
+    return;
+  }
+  if (role === "supervisor" && !approverRegistrationCode) {
+    showError(registerError, "请输入审批人注册码");
+    approverCode.focus();
+    return;
+  }
+
+  registerButton.disabled = true;
+  registerButton.textContent = "注册中…";
+  try {
+    const avatarDataUrl = await readDataUrl(avatarInput.files[0]);
+    const response = await fetch("/auth/register", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        nickname,
+        password,
+        role,
+        approver_code: role === "supervisor" ? approverRegistrationCode : null,
+        avatar_data_url: avatarDataUrl
+      })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.ok && data.status === "ok") {
+      window.location.replace(data.redirect || "/");
+      return;
+    }
+    if (response.status === 429) {
+      showError(registerError, "尝试次数过多，请稍后再试");
+    } else {
+      showError(registerError, data.reply || "注册失败，请检查填写内容");
+    }
+  } catch (error) {
+    showError(registerError, error.message || "网络异常，请稍后重试");
+  } finally {
+    registerButton.disabled = false;
+    registerButton.textContent = "注册并登录";
+  }
+});
+
+window.addEventListener("load", () => {
+  const mode = new URLSearchParams(window.location.search).get("mode");
+  if (mode === "approver") {
+    openRegistration("supervisor");
+  } else if (mode === "register") {
+    openRegistration("warehouse_keeper");
+  } else {
+    document.getElementById("login-nickname").focus();
+  }
+});
 </script>
 </body>
 </html>

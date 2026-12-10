@@ -54,6 +54,7 @@ class ToolContext:
     memory: SessionMemory
     audit: AuditLog
     operator: str = "system"
+    operator_id: str | None = None
     session_id: str = "default"
     role: str = config.DEFAULT_ROLE
     knowledge: Any = None
@@ -104,6 +105,8 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
     # 以持久化缓存中的时间戳为准：进程重启和多实例共享 PG 时仍能正确去重。
     if cached and time.time() - cached_at <= config.IDEM_WINDOW_SECONDS:
         ctx.audit.write("idempotent_replay", session=ctx.session_id,
+                        operator=ctx.operator, operator_id=ctx.operator_id,
+                        role=ctx.role,
                         fingerprint=fp, order=cached.get("order_no"))
         replay = dict(cached["payload"])
         replay["status"] = "replayed"
@@ -112,7 +115,9 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
     parsed = ParsedIntent(intent=intent, slots=dict(params))
     decision = ctx.gate.precheck(parsed, ctx.role)
     risk = decision.as_dict()
-    ctx.audit.write("risk", session=ctx.session_id, tool=tool_name, decision=risk)
+    ctx.audit.write("risk", session=ctx.session_id, operator=ctx.operator,
+                    operator_id=ctx.operator_id, role=ctx.role,
+                    tool=tool_name, decision=risk)
 
     if decision.decision is Decision.REJECT:
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
@@ -120,11 +125,14 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
     if decision.decision is Decision.NEED_APPROVAL:
         ticket_id = ctx.store.create_ticket({
             "intent": intent.value, "slots": dict(params), "role": ctx.role,
-            "operator": ctx.operator, "session_id": ctx.session_id,
+            "operator": ctx.operator, "operator_id": ctx.operator_id,
+            "session_id": ctx.session_id,
             "reasons": decision.reasons, "tool": tool_name,
         })
         session.pending_ticket = ticket_id
         ctx.audit.write("approval_required", session=ctx.session_id, ticket=ticket_id,
+                        operator=ctx.operator, operator_id=ctx.operator_id,
+                        role=ctx.role,
                         reasons=decision.reasons)
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
                       "status": "need_approval", "ticket_id": ticket_id,
@@ -143,10 +151,12 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
                       "status": "error", "message": f"系统异常：{type(exc).__name__}: {exc}"})
 
     verify = ctx.gate.verify_write(intent, params, data)
-    ctx.audit.write("verify", session=ctx.session_id, tool=tool_name,
+    ctx.audit.write("verify", session=ctx.session_id, operator=ctx.operator,
+                    operator_id=ctx.operator_id, role=ctx.role, tool=tool_name,
                     passed=verify["passed"], checks=verify["checks"])
-    ctx.audit.write("tool_call", session=ctx.session_id, tool=tool_name,
-                    order=data.get("order_no"))
+    ctx.audit.write("tool_call", session=ctx.session_id, operator=ctx.operator,
+                    operator_id=ctx.operator_id, role=ctx.role,
+                    tool=tool_name, order=data.get("order_no"))
     warnings = [c.detail for c in decision.checks if not c.passed and c.level == "warn"]
     payload = {"tool": tool_name, "intent": intent.value, "slots": params,
                "status": "done", "data": data, "verify": verify,
