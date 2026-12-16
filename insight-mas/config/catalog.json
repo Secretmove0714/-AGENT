@@ -1,0 +1,170 @@
+{
+  "datasets": [
+    {
+      "source_id": "sales_demo",
+      "name": "示例销售数据",
+      "backend": "postgres",
+      "schema_name": "public",
+      "tables": [
+        {
+          "name": "sales",
+          "description": "订单销售明细，仅用于演示受控分析链路。",
+          "columns": [
+            {
+              "name": "order_id",
+              "data_type": "bigint",
+              "description": "订单编号",
+              "sensitivity": "internal",
+              "allowed_roles": ["analyst", "finance", "viewer"]
+            },
+            {
+              "name": "order_date",
+              "data_type": "date",
+              "description": "下单日期，格式 YYYY-MM-DD",
+              "sensitivity": "internal",
+              "allowed_roles": []
+            },
+            {
+              "name": "region",
+              "data_type": "text",
+              "description": "销售区域",
+              "sensitivity": "public",
+              "allowed_roles": []
+            },
+            {
+              "name": "category",
+              "data_type": "text",
+              "description": "产品品类",
+              "sensitivity": "public",
+              "allowed_roles": []
+            },
+            {
+              "name": "channel",
+              "data_type": "text",
+              "description": "销售渠道",
+              "sensitivity": "public",
+              "allowed_roles": []
+            },
+            {
+              "name": "revenue",
+              "data_type": "numeric",
+              "description": "订单收入（含税，单位：元）",
+              "sensitivity": "internal",
+              "allowed_roles": ["analyst", "finance"]
+            },
+            {
+              "name": "quantity",
+              "data_type": "integer",
+              "description": "销售件数",
+              "sensitivity": "internal",
+              "allowed_roles": ["analyst", "finance", "viewer"]
+            },
+            {
+              "name": "cost",
+              "data_type": "numeric",
+              "description": "订单成本（单位：元）",
+              "sensitivity": "confidential",
+              "allowed_roles": ["finance"]
+            }
+          ]
+        }
+      ],
+      "metrics": [
+        {
+          "key": "sales_amount",
+          "name": "销售额",
+          "aliases": ["销售额", "营收", "收入"],
+          "table": "sales",
+          "expression": "SUM(\"revenue\")",
+          "aggregation": "sum",
+          "required_columns": ["revenue"],
+          "allowed_roles": ["analyst", "finance"],
+          "description": "对订单收入求和，单位为元。"
+        },
+        {
+          "key": "order_count",
+          "name": "订单量",
+          "aliases": ["订单量", "订单数", "单量"],
+          "table": "sales",
+          "expression": "COUNT(DISTINCT \"order_id\")",
+          "aggregation": "count",
+          "required_columns": ["order_id"],
+          "allowed_roles": ["analyst", "finance", "viewer"],
+          "description": "去重后的订单数量。"
+        },
+        {
+          "key": "units_sold",
+          "name": "销量",
+          "aliases": ["销量", "销售件数", "件数"],
+          "table": "sales",
+          "expression": "SUM(\"quantity\")",
+          "aggregation": "sum",
+          "required_columns": ["quantity"],
+          "allowed_roles": ["analyst", "finance", "viewer"],
+          "description": "销售件数之和。"
+        },
+        {
+          "key": "avg_order_value",
+          "name": "平均客单价",
+          "aliases": ["平均客单价", "客单价"],
+          "table": "sales",
+          "expression": "AVG(\"revenue\")",
+          "aggregation": "avg",
+          "required_columns": ["revenue"],
+          "allowed_roles": ["analyst", "finance"],
+          "description": "每笔订单的平均收入。"
+        },
+        {
+          "key": "gross_profit",
+          "name": "毛利",
+          "aliases": ["毛利", "毛利润", "利润"],
+          "table": "sales",
+          "expression": "SUM(\"revenue\" - \"cost\")",
+          "aggregation": "sum",
+          "required_columns": ["revenue", "cost"],
+          "allowed_roles": ["finance"],
+          "description": "收入减去成本，仅财务角色可见。"
+        }
+      ],
+      "dimensions": [
+        {
+          "key": "region",
+          "name": "地区",
+          "aliases": ["地区", "区域"],
+          "table": "sales",
+          "expression": "\"region\"",
+          "required_columns": ["region"],
+          "allowed_roles": []
+        },
+        {
+          "key": "category",
+          "name": "品类",
+          "aliases": ["品类", "类别", "产品类别"],
+          "table": "sales",
+          "expression": "\"category\"",
+          "required_columns": ["category"],
+          "allowed_roles": []
+        },
+        {
+          "key": "channel",
+          "name": "渠道",
+          "aliases": ["渠道"],
+          "table": "sales",
+          "expression": "\"channel\"",
+          "required_columns": ["channel"],
+          "allowed_roles": []
+        },
+        {
+          "key": "month",
+          "name": "月份",
+          "aliases": ["月份", "月度", "月"],
+          "table": "sales",
+          "expression": "to_char(\"order_date\", 'YYYY-MM')",
+          "required_columns": ["order_date"],
+          "allowed_roles": []
+        }
+      ]
+    }
+  ]
+}
+

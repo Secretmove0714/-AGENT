@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Insight MAS 多智能体数据分析助手：受控、可追溯的数据分析工作台。"
+    />
+    <title>Insight MAS · 多智能体数据分析助手</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <script src="/static/js/theme-init.js?v=0.5.0"></script>
+    <link rel="stylesheet" href="/static/app.css?v=0.5.0" />
+    <script type="module" src="/static/app.js?v=0.5.0"></script>
+  </head>
+  <body>
+    <a class="skip-link" href="#questionInput">跳到分析输入</a>
+    <div class="app-shell">
+      <aside class="sidebar" id="sidebar" aria-label="侧边导航">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none">
+              <rect width="40" height="40" rx="13" fill="url(#brand-gradient)" />
+              <path
+                d="M11 25.5L16.4 18.4L21.1 21.7L28.9 12.5"
+                stroke="white"
+                stroke-width="2.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <circle cx="11" cy="25.5" r="2.3" fill="white" />
+              <circle cx="16.4" cy="18.4" r="2.3" fill="white" />
+              <circle cx="21.1" cy="21.7" r="2.3" fill="white" />
+              <circle cx="28.9" cy="12.5" r="2.7" fill="#8EF0DD" />
+              <defs>
+                <linearGradient
+                  id="brand-gradient"
+                  x1="3"
+                  y1="3"
+                  x2="37"
+                  y2="37"
+                  gradientUnits="userSpaceOnUse"
+                >
+                  <stop stop-color="#4F7CFF" />
+                  <stop offset="1" stop-color="#10B7A5" />
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <span class="brand-name">Insight MAS</span>
+            <span class="brand-sub">多智能体数据分析助手</span>
+          </div>
+        </div>
+
+        <button class="new-analysis-btn" id="newAnalysisBtn" type="button">
+          <span class="new-btn-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </span>
+          <span>新建分析</span>
+          <span class="new-btn-hint">N</span>
+        </button>
+
+        <section class="side-block" aria-labelledby="role-heading">
+          <div class="side-heading">
+            <span id="role-heading">演示角色</span>
+            <span class="side-tag">RBAC</span>
+          </div>
+          <div
+            class="role-switch"
+            id="roleSwitch"
+            role="radiogroup"
+            aria-label="选择演示角色"
+          ></div>
+          <p class="demo-note" id="roleDescription">
+            正在加载角色权限说明…
+          </p>
+        </section>
+
+        <section class="side-block side-prompts" aria-labelledby="prompt-heading">
+          <div class="side-heading">
+            <span id="prompt-heading">快捷提问</span>
+            <span class="side-count" id="promptCount"></span>
+          </div>
+          <div class="prompt-list" id="promptList"></div>
+        </section>
+
+        <section class="side-block history-block" aria-labelledby="history-heading">
+          <div class="side-heading">
+            <span id="history-heading">本次会话</span>
+            <button class="text-btn" id="clearHistoryBtn" type="button" hidden>
+              清空
+            </button>
+          </div>
+          <div class="history-list" id="historyList">
+            <div class="history-empty">还没有分析记录</div>
+          </div>
+          <p class="history-footnote">仅保留在当前页面会话</p>
+        </section>
+
+        <div class="sidebar-footer">
+          <div class="health-indicator" id="healthIndicator">
+            <span class="health-dot" aria-hidden="true"></span>
+            <span id="healthText">正在连接分析服务…</span>
+          </div>
+          <a class="docs-link" href="/docs" target="_blank" rel="noreferrer">
+            <span>FastAPI 文档</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 17L17 7M7 7h10v10" />
+            </svg>
+          </a>
+        </div>
+      </aside>
+
+      <button
+        class="sidebar-scrim"
+        id="sidebarScrim"
+        type="button"
+        aria-label="关闭侧边栏"
+        tabindex="-1"
+      ></button>
+
+      <main class="main">
+        <header class="topbar">
+          <button
+            class="mobile-menu-btn"
+            id="menuBtn"
+            type="button"
+            aria-label="打开导航"
+            aria-controls="sidebar"
+            aria-expanded="false"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 7h16M4 12h16M4 17h16" />
+            </svg>
+          </button>
+          <div class="topbar-title">
+            <span class="eyebrow">INSIGHT WORKBENCH</span>
+            <h1>分析工作台</h1>
+          </div>
+          <div class="topbar-meta">
+            <button
+              class="theme-toggle"
+              id="themeToggle"
+              type="button"
+              aria-label="切换主题"
+              title="切换主题：跟随系统 / 浅色 / 深色"
+            >
+              <span class="theme-toggle-icon" id="themeToggleIcon" aria-hidden="true"></span>
+              <span class="theme-label" id="themeLabel">跟随系统</span>
+            </button>
+            <span class="meta-pill safe-pill">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3l7 3v5c0 4.4-2.8 7.9-7 10-4.2-2.1-7-5.6-7-10V6l7-3z" />
+                <path d="M9 12l2 2 4-4" />
+              </svg>
+              受控只读
+            </span>
+            <span class="meta-pill session-pill">
+              <span>会话</span>
+              <code id="sessionLabel">—</code>
+            </span>
+          </div>
+        </header>
+
+        <div class="page-content">
+          <section class="hero" id="heroSection">
+            <div class="hero-copy">
+              <div class="hero-kicker">
+                <span class="kicker-spark" aria-hidden="true"></span>
+                多智能体协作分析
+              </div>
+              <h2>
+                把业务问题，变成<br />
+                <span class="gradient-text">可追溯的数据结论。</span>
+              </h2>
+              <p class="hero-description">
+                规划、取数、统计、可视化与复核分工协作。每个数字都绑定证据，
+                每次查询都经过角色权限与只读边界校验。
+              </p>
+              <div class="hero-stats" aria-label="工作台数据概览">
+                <div class="hero-stat">
+                  <strong data-bind="rows">—</strong>
+                  <span>样本订单</span>
+                </div>
+                <div class="hero-stat">
+                  <strong data-bind="metrics">—</strong>
+                  <span>指标口径</span>
+                </div>
+                <div class="hero-stat">
+                  <strong data-bind="dimensions">—</strong>
+                  <span>分析维度</span>
+                </div>
+                <div class="hero-stat">
+                  <strong data-bind="agents">—</strong>
+                  <span>协作智能体</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="hero-visual" aria-hidden="true">
+              <div class="visual-glow visual-glow-one"></div>
+              <div class="visual-glow visual-glow-two"></div>
+              <div class="preview-window">
+                <div class="preview-head">
+                  <div class="window-dots">
+                    <span></span><span></span><span></span>
+                  </div>
+                  <span class="preview-head-title">分析预览</span>
+                  <span class="preview-verified">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M20 6L9 17l-5-5" />
+                    </svg>
+                    已复核
+                  </span>
+                </div>
+                <div class="preview-body">
+                  <div class="preview-question">
+                    <span class="preview-q-label">Q</span>
+                    <span>按地区统计销售额，并给出占比</span>
+                  </div>
+                  <div class="preview-kpis">
+                    <div class="preview-kpi">
+                      <span>总销售额</span>
+                      <strong>¥3,358,500</strong>
+                    </div>
+                    <div class="preview-kpi">
+                      <span>最高地区</span>
+                      <strong>华东 <em>30.71%</em></strong>
+                    </div>
+                  </div>
+                  <div class="mini-chart">
+                    <div class="mini-chart-head">
+                      <span>销售额按地区分布</span>
+                      <span>柱状图</span>
+                    </div>
+                    <div class="mini-bars">
+                      <div class="mini-bar-item">
+                        <div class="mini-bar" style="--bar-height: 92%"></div>
+                        <span>华东</span>
+                      </div>
+                      <div class="mini-bar-item">
+                        <div class="mini-bar" style="--bar-height: 80%"></div>
+                        <span>华南</span>
+                      </div>
+                      <div class="mini-bar-item">
+                        <div class="mini-bar" style="--bar-height: 63%"></div>
+                        <span>华北</span>
+                      </div>
+                      <div class="mini-bar-item">
+                        <div class="mini-bar" style="--bar-height: 48%"></div>
+                        <span>西南</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="preview-evidence-chain">
+                    <span class="chain-label">证据链</span>
+                    <code>ev-query-r0</code>
+                    <span class="chain-arrow">→</span>
+                    <code>ev-calc-share-r0</code>
+                    <span class="chain-check">✓</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="composer-section" aria-label="提交分析问题">
+            <form class="composer" id="askForm" autocomplete="off">
+              <div class="composer-main">
+                <div class="composer-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 3l1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3z" />
+                    <path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16z" />
+                  </svg>
+                </div>
+                <textarea
+                  id="questionInput"
+                  name="question"
+                  rows="2"
+                  maxlength="400"
+                  placeholder="用自然语言描述你的分析问题，例如：按地区统计销售额，并给出占比"
+                  aria-label="分析问题"
+                  aria-describedby="composerShortcutHelp"
+                ></textarea>
+              </div>
+              <div class="composer-bottom">
+                <div class="composer-shortcuts" id="composerShortcutHelp">
+                  <span><kbd>Enter</kbd> 发送</span>
+                  <span class="shortcut-sep">·</span>
+                  <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+                  <span class="char-count" id="charCount">0 / 400</span>
+                </div>
+                <button class="send-btn" id="submitBtn" type="submit">
+                  <span class="send-label">开始分析</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5 12h14M13 6l6 6-6 6" />
+                  </svg>
+                </button>
+              </div>
+            </form>
+            <div class="composer-chips" id="composerChips" aria-label="推荐分析问题"></div>
+          </section>
+
+          <section class="loading-panel" id="loadingPanel" aria-live="polite" hidden>
+            <div class="loading-card">
+              <div class="loading-top">
+                <div class="loading-spinner" aria-hidden="true">
+                  <span></span>
+                </div>
+                <div class="loading-copy">
+                  <div class="loading-heading-row">
+                    <strong>多智能体正在协作分析</strong>
+                    <span class="loading-schematic">流程示意</span>
+                  </div>
+                  <p id="loadingQuestion">正在生成可追溯结论…</p>
+                </div>
+                <button class="stop-wait-btn" id="stopWaitBtn" type="button">
+                  停止等待
+                </button>
+              </div>
+              <div class="loading-steps" aria-hidden="true">
+                <div class="loading-step" style="--delay: 0s">
+                  <span>1</span>规划问题
+                </div>
+                <div class="loading-step" style="--delay: 0.12s">
+                  <span>2</span>确认口径
+                </div>
+                <div class="loading-step" style="--delay: 0.24s">
+                  <span>3</span>只读查询
+                </div>
+                <div class="loading-step" style="--delay: 0.36s">
+                  <span>4</span>统计计算
+                </div>
+                <div class="loading-step" style="--delay: 0.48s">
+                  <span>5</span>证据复核
+                </div>
+                <div class="loading-step" style="--delay: 0.6s">
+                  <span>6</span>生成报告
+                </div>
+              </div>
+              <p class="loading-note">以上步骤用于说明分析链路，不代表后端实时进度。</p>
+            </div>
+          </section>
+
+          <section class="inline-error" id="inlineError" role="alert" hidden></section>
+
+          <section class="result-root" id="resultRoot" aria-live="polite" hidden></section>
+
+          <section class="empty-state" id="emptyState">
+            <div class="capability-grid">
+              <article class="capability-card">
+                <div class="capability-icon icon-blue">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="5" r="2.3" />
+                    <circle cx="5" cy="18" r="2.3" />
+                    <circle cx="19" cy="18" r="2.3" />
+                    <path d="M10.7 7l-4 8.6M13.3 7l4 8.6M7.3 18h9.4" />
+                  </svg>
+                </div>
+                <div>
+                  <h3>七个角色，各司其职</h3>
+                  <p>规划、口径、查询、统计、可视化、复核与报告串行协作，每一步都留下结构化产物。</p>
+                </div>
+              </article>
+              <article class="capability-card">
+                <div class="capability-icon icon-teal">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 3l7 3v5c0 4.4-2.8 7.9-7 10-4.2-2.1-7-5.6-7-10V6l7-3z" />
+                    <path d="M9 12l2 2 4-4" />
+                  </svg>
+                </div>
+                <div>
+                  <h3>数字都能回到证据</h3>
+                  <p>每条结论绑定查询或计算证据，独立复核器在交付前检查数值、图表与引用完整性。</p>
+                </div>
+              </article>
+              <article class="capability-card">
+                <div class="capability-icon icon-amber">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="4" y="10" width="16" height="10" rx="2.5" />
+                    <path d="M8 10V7.5a4 4 0 018 0V10M12 14v2.5" />
+                  </svg>
+                </div>
+                <div>
+                  <h3>只读与权限双重护栏</h3>
+                  <p>参数化 SQL、AST 表列白名单、PostgreSQL 只读事务和角色隔离共同阻止越权与写操作。</p>
+                </div>
+              </article>
+            </div>
+
+            <div class="dataset-strip">
+              <div class="dataset-strip-main">
+                <div class="dataset-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <ellipse cx="12" cy="5" rx="7.5" ry="3" />
+                    <path d="M4.5 5v7c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3V5" />
+                    <path d="M4.5 12v7c0 1.7 3.4 3 7.5 3s7.5-1.3 7.5-3v-7" />
+                  </svg>
+                </div>
+                <div>
+                  <span class="dataset-eyebrow">当前示例数据源</span>
+                  <strong data-bind="datasetName">示例销售数据</strong>
+                </div>
+              </div>
+              <div class="dataset-facts">
+                <span><b data-bind="rows">—</b> 条订单</span>
+                <span><b data-bind="tables">—</b> 张表</span>
+                <span><b data-bind="metrics">—</b> 个指标</span>
+                <span class="readonly-fact"><i></i>只读沙箱</span>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <footer class="page-footer">
+          <span>Insight MAS · FastAPI 演示界面</span>
+          <span>角色切换仅用于本地权限演示，生产环境应由 SSO 身份注入</span>
+        </footer>
+      </main>
+    </div>
+
+    <div class="toast-region" id="toastRegion" aria-live="polite" aria-atomic="true"></div>
+    <noscript>
+      <div class="noscript-banner">此页面需要启用 JavaScript 才能进行交互式分析。</div>
+    </noscript>
+  </body>
+</html>
+
