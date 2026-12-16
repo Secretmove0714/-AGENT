@@ -27,6 +27,7 @@ class Decision(str, Enum):
     ALLOW = "allow"
     NEED_APPROVAL = "need_approval"
     REJECT = "reject"
+    FORBIDDEN = "forbidden"
 
 
 @dataclass(frozen=True)
@@ -167,3 +168,38 @@ class ToolSpec:
     params: dict[str, str]
     func: Callable[..., Any]
     requires_approval: bool = False
+
+
+@dataclass(frozen=True)
+class AuditEvent:
+    """跨模块审计事件契约，保留原有 JSONL 扁平字段兼容性。"""
+
+    ts: str
+    event: str
+    fields: dict[str, Any] = field(default_factory=dict)
+    event_id: str = ""
+    prev_hash: str = ""
+    event_hash: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        record = {"ts": self.ts, "event": self.event}
+        if self.event_id:
+            record["event_id"] = self.event_id
+        record.update(self.fields)
+        if self.prev_hash:
+            record["prev_hash"] = self.prev_hash
+        if self.event_hash:
+            record["event_hash"] = self.event_hash
+        return record
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "AuditEvent":
+        reserved = {"ts", "event", "event_id", "prev_hash", "event_hash"}
+        return cls(
+            ts=str(value.get("ts") or ""),
+            event=str(value.get("event") or "unknown"),
+            fields={key: item for key, item in value.items() if key not in reserved},
+            event_id=str(value.get("event_id") or ""),
+            prev_hash=str(value.get("prev_hash") or ""),
+            event_hash=str(value.get("event_hash") or ""),
+        )

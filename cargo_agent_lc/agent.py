@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from langchain.agents import create_agent
@@ -29,11 +31,14 @@ if __package__ in (None, ""):
 
 from . import config, nlu
 from .audit import AuditLog
+from .authorization import unauthorized_warehouses
+from .budget import BudgetExceeded, RequestBudget
 from .llm_factory import build_chat_model
 from .knowledge import KnowledgeBase
 from .memory import Session, SessionMemory
-from .models import Intent, ParsedIntent
+from .models import Intent, ParsedIntent, ToolKind, ToolResult
 from .multi_agent import MultiAgentOrchestrator, build_resolution_tools
+from .model_runtime import CircuitBreaker, ModelDegraded, ModelRuntime
 from .risk import RiskGate
 from .store import Store, WAREHOUSES
 from .tools import TOOL_BY_INTENT, ToolContext, build_tools
@@ -96,14 +101,30 @@ class CargoAgentLC:
     def __init__(self, store: Store | None = None, model=_MODEL_UNSET,
                  audit_path: str | None = "data/audit.jsonl",
                  snapshot_path: str | None = None,
-                 knowledge: KnowledgeBase | None = None):
+                 knowledge: KnowledgeBase | None = None,
+                 audit_log: AuditLog | None = None,
+                 model_quota_check: Callable[[str], None] | None = None,
+                 model_backoff_seconds: float | None = None,
+                 circuit_breaker: CircuitBreaker | None = None):
         self.store = store or Store(snapshot_path=snapshot_path)
         # 调用方显式传 model=None 表示禁用模型；省略参数才自动读取 .env 配置。
         self.model = build_chat_model() if model is _MODEL_UNSET else model
         self.gate = RiskGate(self.store)
         self.memory = SessionMemory()
         self.store.attach_memory(self.memory)  # 会话历史随快照持久化
-        self.audit = AuditLog(audit_path)
+        self.audit = audit_log or AuditLog(audit_path)
+        self.model_quota_check = model_quota_check
+        self.circuit_breaker = circuit_breaker or CircuitBreaker()
+        self.model_runtime = (
+            ModelRuntime(
+                self.llm_name,
+                self.audit,
+                breaker=self.circuit_breaker,
+                backoff_seconds=model_backoff_seconds,
+            )
+            if self.model is not None
+            else None
+        )
         knowledge_path = os.getenv("KNOWLEDGE_PATH")
         self.knowledge = knowledge or KnowledgeBase(
             knowledge_path or Path(__file__).resolve().parent.parent / "knowledge"
@@ -120,7 +141,10 @@ class CargoAgentLC:
     # ================================================================== 主入口
     def handle(self, text: str, session_id: str = "default", operator: str = "u1001",
                role: str = config.DEFAULT_ROLE,
-               operator_id: str | None = None) -> dict:
+               operator_id: str | None = None,
+               warehouses: tuple[str, ...] | None = None,
+               quota_subject: str | None = None) -> dict:
+        budget = RequestBudget.from_config(subject=quota_subject)
         session = self.memory.get(session_id)
         parsed = self._continue_pending(session, nlu.parse(text, self.store))
         self.audit.write(
@@ -137,27 +161,43 @@ class CargoAgentLC:
             if parsed.missing:
                 session.pending = parsed.as_dict()
                 return self._finish(session, text, parsed, "clarify",
-                                    self._clarify_text(parsed), path="multi_rule")
+                                    self._clarify_text(parsed), path="multi_rule",
+                                    budget=budget)
             return self._finish(
-                session, text, parsed, "clarify", self._help_text(), path="multi_rule"
+                session, text, parsed, "clarify", self._help_text(),
+                path="multi_rule", budget=budget,
             )
 
         if parsed.intent is Intent.UNKNOWN or parsed.missing:
             return self._run_agent(
-                parsed, session, text, operator, role, operator_id
+                parsed, session, text, operator, role, operator_id,
+                warehouses=warehouses, budget=budget,
             )
         return self._run_rule(
-            parsed, session, text, operator, role, operator_id
+            parsed, session, text, operator, role, operator_id,
+            warehouses=warehouses, budget=budget,
         )
 
     # ================================================================== 快路径：规则路由直调工具
     def _run_rule(self, parsed: ParsedIntent, session: Session, text: str,
                   operator: str, role: str,
-                  operator_id: str | None = None) -> dict:
-        ctx = self._ctx(session, operator, role, operator_id)
-        outcome = self.multi_agent.run_parsed(
-            parsed, session, text, operator, role, ctx, self._invoke
+                  operator_id: str | None = None,
+                  warehouses: tuple[str, ...] | None = None,
+                  budget: RequestBudget | None = None) -> dict:
+        budget = budget or RequestBudget.from_config()
+        ctx = self._ctx(
+            session, operator, role, operator_id, warehouses, budget=budget
         )
+        try:
+            outcome = self.multi_agent.run_parsed(
+                parsed, session, text, operator, role, ctx, self._invoke
+            )
+        except BudgetExceeded as exc:
+            return self._finish(
+                session, text, parsed, "error",
+                f"请求已终止：{exc}\n（未产生任何库存变动）",
+                path="multi_rule", budget=budget,
+            )
         return self._report(
             parsed, session, text, outcome.payload, ctx,
             path=outcome.path, trace=outcome.trace, agents=outcome.agents,
@@ -166,26 +206,50 @@ class CargoAgentLC:
     # ================================================================== 慢路径：LangChain agent 图
     def _run_agent(self, parsed: ParsedIntent, session: Session, text: str,
                    operator: str, role: str,
-                   operator_id: str | None = None) -> dict:
-        ctx = self._ctx(session, operator, role, operator_id)
-        try:
+                   operator_id: str | None = None,
+                   warehouses: tuple[str, ...] | None = None,
+                   budget: RequestBudget | None = None) -> dict:
+        budget = budget or RequestBudget.from_config()
+        ctx = self._ctx(
+            session, operator, role, operator_id, warehouses, budget=budget
+        )
+
+        def invoke_graph():
             graph = create_agent(
-                self.model, build_resolution_tools(ctx), system_prompt=SYSTEM_PROMPT
+                self.model,
+                build_resolution_tools(ctx),
+                system_prompt=SYSTEM_PROMPT,
             )
-            result = graph.invoke(
+            return graph.invoke(
                 {"messages": [("user", text)]},
                 config={"recursion_limit": 8},
             )
-        except Exception as exc:  # 模型网关挂了不能拖垮业务，降级回规则行为
-            self.audit.write("agent_error", session=session.session_id,
-                             error=f"{type(exc).__name__}: {exc}")
+
+        try:
+            if self.model_runtime is None:
+                raise ModelDegraded("not_configured", "模型未配置")
+            result = self.model_runtime.invoke(
+                invoke_graph,
+                budget,
+                quota_check=self.model_quota_check,
+            )
+        except ModelDegraded as exc:  # 模型网关挂了不能拖垮业务，降级回规则行为
+            self.audit.write(
+                "agent_error",
+                session=session.session_id,
+                error_type=exc.error_type,
+                error=str(exc),
+                attempts=exc.attempts,
+                degradation_reason=exc.error_type,
+            )
             if parsed.missing:
                 session.pending = parsed.as_dict()
                 return self._finish(session, text, parsed, "clarify",
                                     self._clarify_text(parsed) + "\n（模型暂不可用，已切换规则模式）",
-                                    path="multi_model")
+                                    path="multi_model", budget=budget)
             return self._finish(
-                session, text, parsed, "clarify", self._help_text(), path="multi_model"
+                session, text, parsed, "clarify", self._help_text(),
+                path="multi_model", budget=budget,
             )
 
         payload = None
@@ -201,7 +265,7 @@ class CargoAgentLC:
                 session.pending = parsed.as_dict()
             return self._finish(session, text, parsed, "clarify",
                                 _text_of(result["messages"][-1]) or self._clarify_text(parsed),
-                                path="multi_model")
+                                path="multi_model", budget=budget)
         outcome = self.multi_agent.run_model_resolution(
             parsed, payload, session, operator, role, ctx, self._invoke, raw=text
         )
@@ -213,7 +277,8 @@ class CargoAgentLC:
     # ================================================================== 审批
     def approve(self, ticket_id: str, approver: str = "manager",
                 role: str = "supervisor",
-                approver_id: str | None = None) -> dict:
+                approver_id: str | None = None,
+                warehouses: tuple[str, ...] | None = None) -> dict:
         ticket = self.store.get_ticket(ticket_id)
         if not ticket:
             return {"status": "error", "reply": f"工单 {ticket_id} 不存在", "ticket_id": ticket_id}
@@ -224,6 +289,15 @@ class CargoAgentLC:
         if not RiskGate.can_approve(role):
             return {"status": "error", "reply": f"角色 {role} 无审批权限", "ticket_id": ticket_id}
         info = ticket["payload"]
+        denied = unauthorized_warehouses(
+            warehouses, info.get("intent", ""), info.get("slots") or {}
+        )
+        if denied:
+            return {
+                "status": "forbidden",
+                "reply": "无权审批该仓库的工单：" + "、".join(denied),
+                "ticket_id": ticket_id,
+            }
         requester_id = info.get("operator_id")
         requester_name = info.get("operator")
         if (
@@ -245,7 +319,11 @@ class CargoAgentLC:
         slots = dict(info["slots"])
         session = self.memory.get(info["session_id"])
 
-        ctx = self._ctx(session, approver, "admin", approver_id)
+        budget = RequestBudget.from_config()
+        ctx = self._ctx(
+            session, approver, "admin", approver_id,
+            warehouses=warehouses, budget=budget,
+        )
         outcome = self.multi_agent.execute_approved_ticket(
             ticket_id, intent, slots, session,
             operator=info.get("operator", approver),
@@ -268,6 +346,7 @@ class CargoAgentLC:
         )
         self.audit.write(
             "approval_done",
+            critical=True,
             ticket=ticket_id,
             approver=approver,
             operator_id=approver_id,
@@ -281,7 +360,8 @@ class CargoAgentLC:
 
     def reject_ticket(self, ticket_id: str, approver: str = "manager",
                      role: str = "supervisor",
-                     approver_id: str | None = None) -> dict:
+                     approver_id: str | None = None,
+                     warehouses: tuple[str, ...] | None = None) -> dict:
         ticket = self.store.get_ticket(ticket_id)
         if not ticket:
             return {"status": "error", "ticket_id": ticket_id,
@@ -293,6 +373,15 @@ class CargoAgentLC:
             return {"status": "error", "ticket_id": ticket_id,
                     "reply": f"角色 {role} 无审批权限"}
         info = ticket["payload"]
+        denied = unauthorized_warehouses(
+            warehouses, info.get("intent", ""), info.get("slots") or {}
+        )
+        if denied:
+            return {
+                "status": "forbidden",
+                "ticket_id": ticket_id,
+                "reply": "无权审批该仓库的工单：" + "、".join(denied),
+            }
         requester_id = info.get("operator_id")
         requester_name = info.get("operator")
         if (
@@ -309,6 +398,7 @@ class CargoAgentLC:
                     "reply": f"工单 {ticket_id} 已被其他审批人处理"}
         self.audit.write(
             "approval_rejected",
+            critical=True,
             ticket=ticket_id,
             approver=approver,
             operator_id=approver_id,
@@ -319,22 +409,63 @@ class CargoAgentLC:
 
     # ================================================================== 工具调用
     def _ctx(self, session: Session, operator: str, role: str,
-             operator_id: str | None = None) -> ToolContext:
+             operator_id: str | None = None,
+             warehouses: tuple[str, ...] | None = None,
+             budget: RequestBudget | None = None) -> ToolContext:
         return ToolContext(store=self.store, gate=self.gate, memory=self.memory,
                            audit=self.audit, operator=operator,
                            operator_id=operator_id,
                            session_id=session.session_id, role=role,
-                           knowledge=self.knowledge)
+                           knowledge=self.knowledge,
+                           warehouses=warehouses, budget=budget)
 
     def _invoke(self, ctx: ToolContext, intent: Intent, slots: dict) -> dict:
+        started = time.perf_counter()
+        tool_name = (
+            "search_knowledge"
+            if intent is Intent.KNOWLEDGE
+            else TOOL_BY_INTENT[intent]
+        )
+        if ctx.budget is not None:
+            try:
+                ctx.budget.record_tool_call(tool_name)
+            except BudgetExceeded as exc:
+                return {
+                    "tool": tool_name,
+                    "intent": intent.value,
+                    "status": "error",
+                    "message": str(exc),
+                }
+        from .observability import record_tool_metric
+
         if intent is Intent.KNOWLEDGE:
-            return self.knowledge.retrieval_payload(
+            payload = self.knowledge.retrieval_payload(
                 str(slots.get("query", "")), int(slots.get("top_k", 3))
             )
-        tool_name = TOOL_BY_INTENT[intent]
-        lc_tool = next(t for t in build_tools(ctx) if t.name == tool_name)
-        params = {k: slots[k] for k in TOOL_PARAMS.get(intent, ()) if slots.get(k) is not None}
-        return json.loads(lc_tool.invoke(params))
+        else:
+            lc_tool = next(t for t in build_tools(ctx) if t.name == tool_name)
+            params = {
+                k: slots[k] for k in TOOL_PARAMS.get(intent, ())
+                if slots.get(k) is not None
+            }
+            payload = json.loads(lc_tool.invoke(params))
+        status = str(payload.get("status") or "error")
+        kind = (
+            ToolKind.WRITE.value
+            if intent in {Intent.TRANSFER, Intent.OUTBOUND, Intent.INBOUND, Intent.STOCKTAKE}
+            else ToolKind.READ.value
+        )
+        typed = ToolResult(
+            tool=tool_name,
+            ok=status in {"done", "replayed"},
+            kind=kind,
+            data=payload,
+            error=payload.get("message"),
+            elapsed_ms=(time.perf_counter() - started) * 1000,
+            replayed=status == "replayed",
+        )
+        record_tool_metric(typed.tool, status)
+        return typed.data
 
     # ================================================================== 结果渲染
     def _report(self, parsed: ParsedIntent, session: Session, text: str,
@@ -347,8 +478,25 @@ class CargoAgentLC:
         elif status == "replayed":
             reply, status = ("该指令刚刚执行过，本次未重复扣减库存。\n\n"
                              + self._format_ok(payload)), "replayed"
+        elif status == "processing":
+            retry_after = payload.get("retry_after_seconds")
+            suffix = f"，约 {retry_after} 秒后可重试" if retry_after else ""
+            reply, status = (
+                "相同操作正在处理中，本次未重复执行库存写入"
+                + suffix + "。请稍后查看单据或刷新库存，不要重复提交。",
+                "processing",
+            )
         elif status == "blocked":
             reply, status = self._format_blocked(payload), "rejected"
+        elif status == "forbidden":
+            reply, status = (
+                "无权执行该仓库操作，未产生任何库存变动。\n原因：\n"
+                + "\n".join(
+                    f"  · {reason}"
+                    for reason in payload.get("reasons", ["仓库访问越权"])
+                ),
+                "forbidden",
+            )
         elif status == "need_approval":
             reply, status = self._format_approval(payload), "need_approval"
         else:
@@ -357,7 +505,7 @@ class CargoAgentLC:
         return self._finish(session, text, parsed, status, reply, risk=payload.get("risk"),
                             results=[payload], verify=payload.get("verify"),
                             path=path, ticket_id=payload.get("ticket_id"),
-                            trace=trace, agents=agents)
+                            trace=trace, agents=agents, budget=ctx.budget)
 
     def _format_ok(self, payload: dict) -> str:
         intent = payload["intent"]
@@ -576,7 +724,7 @@ class CargoAgentLC:
     def _finish(self, session: Session, text: str, parsed: ParsedIntent, status: str,
                 reply: str, *, path: str = "multi_rule", risk=None, results=None,
                 verify=None, plan=None, ticket_id=None, trace=None,
-                agents=None) -> dict:
+                agents=None, budget: RequestBudget | None = None) -> dict:
         session.touch(text, reply, parsed.intent.value)
         session.last_slots = dict(parsed.slots)
         self.store.autosave()  # 历史在 touch 之后才产生，这里补一次落盘
@@ -595,6 +743,7 @@ class CargoAgentLC:
             "results": results or [],
             "verify": verify,
             "ticket_id": ticket_id,
+            "budget": budget.snapshot() if budget is not None else None,
             "replayed": status == "replayed" or (
                 bool(results) and results[0].get("status") == "replayed"),
         }

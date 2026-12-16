@@ -1,11 +1,20 @@
-# Agent 层依赖
-langchain>=1.0
-langchain-openai>=1.0
-python-dotenv>=1.0
+# 运行时依赖（精确版本，Python 3.13）
+fastapi==0.166.0
+uvicorn[standard]==0.56.0
+pydantic==2.14.4
 
-# 数据层：PostgreSQL（DB_URL 未配置时不装也能跑，走内存版）
-psycopg[binary,pool]>=3.2
+# Agent / 模型
+langchain==1.5.3
+langchain-core==1.9.2
+langchain-openai==1.8.8
+python-dotenv==1.2.4
 
-# HTTP 入口
-fastapi>=0.110
-uvicorn[standard]>=0.27
+# PostgreSQL
+psycopg[binary]==3.3.10
+psycopg-pool==3.3.4
+
+# 头像完整解码、像素限制与无元数据重编码
+Pillow==13.0.0
+
+# 可选 Argon2id 新哈希与 PBKDF2 透明升级
+argon2-cffi==25.1.0

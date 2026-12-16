@@ -1,0 +1,44 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: cargo
+          POSTGRES_PASSWORD: ci-test-password
+          POSTGRES_DB: cargo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U cargo -d cargo"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DB_URL: postgresql://cargo:ci-test-password@localhost:5432/cargo
+      EMPLOYEE_PASSWORD: ci-employee-password
+      SUPERVISOR_PASSWORD: ci-supervisor-password
+      SESSION_SECRET: ci-session-secret-longer-than-thirty-two-characters
+      AUDIT_PATH: ""
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m ruff check cargo_agent_lc tests
+      - run: python -m compileall -q cargo_agent_lc tests run_server.py main.py acceptance_test.py
+      - run: node scripts/check_js.mjs
+      - run: python -m pytest -q

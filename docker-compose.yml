@@ -1,0 +1,50 @@
+name: cargo-agent
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cargo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-cargo}
+    volumes:
+      - cargo-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cargo} -d ${POSTGRES_DB:-cargo}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  app:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_URL: ${DB_URL:?set DB_URL}
+      APP_ENV: production
+      AUTO_MIGRATE: "0"
+      EMPLOYEE_PASSWORD: ${EMPLOYEE_PASSWORD:?set EMPLOYEE_PASSWORD}
+      SUPERVISOR_PASSWORD: ${SUPERVISOR_PASSWORD:?set SUPERVISOR_PASSWORD}
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET}
+      AUDIT_PATH: /app/data/audit.jsonl
+      AUDIT_FALLBACK_PATH: /app/data/audit-fallback.jsonl
+      AVATAR_DIR: /app/avatars
+      RATE_LIMIT_BACKEND: postgres
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+    command:
+      - sh
+      - -c
+      - python -m cargo_agent_lc.migrations postgres --dsn "$$DB_URL" && uvicorn cargo_agent_lc.app:app --host 0.0.0.0 --port 8000 --workers 1
+    ports:
+      - "8000:8000"
+    volumes:
+      - cargo-audit:/app/data
+      - cargo-avatars:/app/avatars
+
+volumes:
+  cargo-pgdata:
+  cargo-audit:
+  cargo-avatars:

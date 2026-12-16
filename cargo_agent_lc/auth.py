@@ -12,9 +12,7 @@ import json
 import os
 import secrets
 import sys
-import threading
 import time
-from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,7 +20,18 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     __package__ = "cargo_agent_lc"
 
-from .user_store import UserRecord, UserStore, normalize_nickname
+from .rate_limit import (
+    MemoryRateLimiter,
+    SQLiteRateLimiter,
+    PgRateLimiter,
+)
+from .store import WAREHOUSES
+from .user_store import (
+    InvalidInviteCode,
+    UserRecord,
+    UserStore,
+    normalize_nickname,
+)
 
 
 SESSION_COOKIE = "cargo_session"
@@ -51,6 +60,8 @@ class Identity:
     avatar_url: str | None = None
     jti: str | None = None
     session_version: int = 0
+    # None 仅用于非生产演示兼容；空元组表示明确无仓库权限。
+    warehouses: tuple[str, ...] | None = None
 
     @property
     def display_name(self) -> str:
@@ -63,6 +74,16 @@ class Identity:
     @property
     def can_approve(self) -> bool:
         return self.role == "supervisor"
+
+    @property
+    def effective_warehouses(self) -> tuple[str, ...]:
+        if self.warehouses is None:
+            return tuple(WAREHOUSES)
+        return tuple(
+            warehouse
+            for warehouse in WAREHOUSES
+            if warehouse in self.warehouses
+        )
 
 
 @dataclass(frozen=True)
@@ -115,47 +136,73 @@ class AuthConfig:
         )
 
 
-class LoginRateLimiter:
-    """按客户端 IP 记录失败次数，窗口过期后自动恢复。"""
-
-    def __init__(self, limit: int = LOGIN_MAX_FAILURES,
-                 window_seconds: int = LOGIN_WINDOW_SECONDS):
-        self.limit = limit
-        self.window_seconds = window_seconds
-        self._failures: dict[str, deque[float]] = defaultdict(deque)
-        self._lock = threading.Lock()
-
-    def _prune(self, client_ip: str, now: float) -> deque[float]:
-        failures = self._failures.get(client_ip)
-        if failures is None:
-            failures = deque()
-            self._failures[client_ip] = failures
-        cutoff = now - self.window_seconds
-        while failures and failures[0] <= cutoff:
-            failures.popleft()
-        return failures
-
-    def is_limited(self, client_ip: str) -> bool:
-        now = time.time()
-        with self._lock:
-            return len(self._prune(client_ip, now)) >= self.limit
-
-    def record_failure(self, client_ip: str) -> None:
-        now = time.time()
-        with self._lock:
-            self._prune(client_ip, now).append(now)
-
-    def clear(self, client_ip: str) -> None:
-        with self._lock:
-            self._failures.pop(client_ip, None)
+LoginRateLimiter = MemoryRateLimiter
 
 
 class AuthManager:
-    def __init__(self, config: AuthConfig):
+    def __init__(
+        self,
+        config: AuthConfig,
+        *,
+        rate_limit_backend: str | None = None,
+        shared_pool=None,
+        login_limit: int = LOGIN_MAX_FAILURES,
+        login_window: int = LOGIN_WINDOW_SECONDS,
+    ):
         self.config = config
-        self.rate_limiter = LoginRateLimiter()
-        self.registration_limiter = LoginRateLimiter(limit=5, window_seconds=60)
-        self.users = UserStore(config.user_db_path)
+        self._owns_pool = False
+        self._shared_pool = shared_pool
+        backend = (
+            rate_limit_backend
+            or os.getenv("RATE_LIMIT_BACKEND", "").strip().lower()
+            or "sqlite"
+        )
+        if backend == "postgres" and self._shared_pool is None:
+            dsn = os.getenv("DB_URL", "").strip()
+            if dsn:
+                try:
+                    from psycopg_pool import ConnectionPool
+
+                    self._shared_pool = ConnectionPool(
+                        dsn,
+                        min_size=1,
+                        max_size=4,
+                        name="cargo-rate-limit",
+                        open=True,
+                        kwargs={"autocommit": True},
+                    )
+                    self._owns_pool = True
+                except Exception:
+                    backend = "sqlite"
+            else:
+                backend = "sqlite"
+        if backend == "postgres" and self._shared_pool is not None:
+            from .migrations import auto_migrate_postgres
+            from .pg_user_store import PgUserStore
+
+            auto_migrate_postgres(self._shared_pool)
+            self.users = PgUserStore(self._shared_pool)
+        else:
+            self.users = UserStore(config.user_db_path)
+        factory = (
+            (lambda limit, window, bucket: PgRateLimiter(
+                self._shared_pool, limit, window, bucket=bucket
+            ))
+            if backend == "postgres" and self._shared_pool is not None
+            else (
+                (lambda limit, window, bucket: SQLiteRateLimiter(
+                    config.user_db_path, limit, window, bucket=bucket
+                ))
+                if backend != "memory"
+                else (lambda limit, window, bucket: MemoryRateLimiter(
+                    limit, window, bucket=bucket
+                ))
+            )
+        )
+        self.rate_limit_backend = backend
+        self.rate_limiter = factory(login_limit, login_window, "login")
+        self.registration_limiter = factory(5, 60, "register")
+        self.quota_limiter = factory(1, 60, "quota")
         Path(config.avatar_dir).expanduser().resolve().mkdir(
             parents=True,
             exist_ok=True,
@@ -163,7 +210,15 @@ class AuthManager:
 
     @classmethod
     def from_env(cls) -> "AuthManager":
-        return cls(AuthConfig.from_env())
+        backend = os.getenv("RATE_LIMIT_BACKEND", "").strip().lower()
+        if not backend:
+            backend = "postgres" if os.getenv("DB_URL", "").strip() else "sqlite"
+        return cls(AuthConfig.from_env(), rate_limit_backend=backend)
+
+    def close(self) -> None:
+        if self._owns_pool and self._shared_pool is not None:
+            self._shared_pool.close()
+            self._shared_pool = None
 
     def authenticate(
         self,
@@ -206,7 +261,7 @@ class AuthManager:
         return self._new_identity(user.role, user=user)
 
     def verify_approver_registration_code(self, code: str | None) -> bool:
-        """只有持有注册码的人才能创建审批人个人账号。"""
+        """开发兼容入口：仅校验环境变量引导码，不参与生产审批人注册。"""
         expected = self.config.approver_registration_code
         if not code or not expected:
             return False
@@ -219,6 +274,100 @@ class AuthManager:
     def approver_registration_configured(self) -> bool:
         return bool(self.config.approver_registration_code)
 
+    @property
+    def approver_invites_enabled(self) -> bool:
+        return True
+
+    def register_account(
+        self,
+        nickname: str,
+        password: str,
+        role: str,
+        *,
+        invite_code: str | None = None,
+        warehouses: list[str] | tuple[str, ...] | None = None,
+    ) -> UserRecord:
+        """自助注册。审批人优先原子消耗一次性邀请。
+
+        仅非生产环境兼容旧的 APPROVER_REGISTRATION_CODE 引导码；生产环境必须
+        使用后台创建、可过期/撤销/限次的邀请，且绝不回退到任何账号密码。
+        """
+        if role != "supervisor":
+            return self.users.create_user(
+                nickname, password, role, warehouses=warehouses
+            )
+        try:
+            return self.users.create_user_with_invite(
+                nickname,
+                password,
+                invite_code,
+                role="supervisor",
+                warehouses=warehouses,
+            )
+        except InvalidInviteCode:
+            app_env = os.getenv("APP_ENV", "").strip().lower()
+            legacy_allowed = app_env not in {"prod", "production"}
+            if (
+                legacy_allowed
+                and invite_code
+                and self.verify_approver_registration_code(invite_code)
+            ):
+                return self.users.create_user(
+                    nickname, password, "supervisor", warehouses=warehouses
+                )
+            raise
+
+    def create_approver_invite(
+        self,
+        *,
+        created_by: str,
+        expires_at: int,
+        max_uses: int = 1,
+    ) -> dict:
+        return self.users.create_invite(
+            created_by=created_by,
+            expires_at=expires_at,
+            max_uses=max_uses,
+        )
+
+    def list_approver_invites(self) -> list[dict]:
+        return self.users.list_invites()
+
+    def revoke_approver_invite(self, invite_id: str, revoked_by: str) -> bool:
+        return self.users.revoke_invite(invite_id, revoked_by)
+
+    def _resolve_warehouses(
+        self,
+        user: UserRecord | None,
+    ) -> tuple[str, ...] | None:
+        """未配置仓库范围的账号仅非生产演示模式默认全仓。"""
+        if user is not None and user.warehouses is not None:
+            return tuple(
+                warehouse
+                for warehouse in WAREHOUSES
+                if warehouse in user.warehouses
+            )
+        app_env = os.getenv("APP_ENV", "").strip().lower()
+        if app_env in {"prod", "production"}:
+            return ()
+        return None
+
+    def revoke_all_sessions(self, user_id: str) -> bool:
+        return self.users.invalidate_all_sessions(user_id)
+
+    def change_password(
+        self,
+        identity: Identity,
+        current_password: str,
+        new_password: str,
+    ) -> bool:
+        if not identity.user_id or not identity.nickname:
+            return False
+        verified = self.users.authenticate(identity.nickname, current_password)
+        if verified is None or verified.id != identity.user_id:
+            return False
+        return self.users.change_password(identity.user_id, new_password)
+
     def revoke_session(self, identity: Identity) -> None:
         if identity.jti:
             self.users.revoke_session(
@@ -227,8 +376,8 @@ class AuthManager:
                 identity.user_id,
             )
 
-    @staticmethod
     def _new_identity(
+        self,
         role: str,
         user: UserRecord | None = None,
     ) -> Identity:
@@ -245,6 +394,7 @@ class AuthManager:
                 else None
             ),
             session_version=user.session_version if user else 0,
+            warehouses=self._resolve_warehouses(user),
         )
 
     def issue_session(self, identity: Identity) -> str:
@@ -337,8 +487,14 @@ class AuthManager:
                 or user.session_version != session_version
             ):
                 return None
+            # 账号数据库是角色事实来源，避免已签名的旧角色字段被继续信任。
+            if user.role != role:
+                return None
+            warehouses = self._resolve_warehouses(user)
         elif session_version != 0:
             return None
+        else:
+            warehouses = self._resolve_warehouses(None)
         return Identity(
             role=role,
             created_at=issued_at,
@@ -348,6 +504,7 @@ class AuthManager:
             avatar_url=avatar_url,
             jti=jti,
             session_version=session_version,
+            warehouses=warehouses,
         )
 
     @staticmethod

@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>API 文档 · 货物管理 Agent</title>
+<link rel="stylesheet" href="/static/css/docs.css">
+<script src="/static/js/docs.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主要内容</a>
+<header class="docs-header">
+  <div>
+    <p class="eyebrow">自托管 OpenAPI 浏览</p>
+    <h1 id="api-title">API 文档</h1>
+    <p id="api-description" class="muted">正在读取 /openapi.json…</p>
+  </div>
+  <nav aria-label="文档导航">
+    <a href="/">工作台</a>
+    <a href="/admin">后台控制</a>
+  </nav>
+</header>
+<main id="main" tabindex="-1">
+  <div class="docs-toolbar">
+    <label for="endpoint-filter">筛选路径或摘要</label>
+    <input id="endpoint-filter" type="search" placeholder="例如 /chat 或库存">
+    <span id="endpoint-count" aria-live="polite"></span>
+  </div>
+  <div id="error" class="error" role="alert" hidden></div>
+  <div id="endpoint-list" class="endpoint-list"></div>
+</main>
+</body>
+</html>

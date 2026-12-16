@@ -13,7 +13,6 @@
 """
 from __future__ import annotations
 
-import json
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -33,6 +32,8 @@ if __package__ in (None, ""):
 
 from . import config
 from .audit import AuditLog
+from .authorization import required_warehouses, warehouse_allowed
+from .budget import BudgetExceeded, RequestBudget
 from .knowledge import KnowledgeBase
 from .memory import Session, SessionMemory
 from .models import Decision, Intent, ParsedIntent, RiskDecision
@@ -51,6 +52,7 @@ from .tools import (
 )
 
 ToolInvoker = Callable[[ToolContext, Intent, dict], dict]
+_SCOPE_UNSET = object()
 
 
 class ProposedStocktakeInput(BaseModel):
@@ -130,6 +132,7 @@ class ActionProposal:
     role: str
     operator: str
     agent: str
+    warehouses: tuple[str, ...] | None = None
 
     def as_dict(self) -> dict:
         return {
@@ -142,6 +145,7 @@ class ActionProposal:
             "role": self.role,
             "operator": self.operator,
             "agent": self.agent,
+            "warehouses": list(self.warehouses) if self.warehouses is not None else None,
         }
 
 
@@ -162,13 +166,27 @@ class MultiAgentOutcome:
 class TraceRecorder:
     MAX_EVENTS = 8
 
-    def __init__(self, audit: AuditLog):
+    def __init__(self, audit: AuditLog, budget: RequestBudget | None = None):
         self.audit = audit
+        self.budget = budget
         self.trace_id = f"T{uuid.uuid4().hex[:12].upper()}"
         self.events: list[dict] = []
 
     def add(self, agent: str, action: str, status: str,
             *, from_agent: str | None = None, detail: str = "") -> None:
+        if self.budget is not None:
+            try:
+                self.budget.record_agent_event()
+                if action == "handoff" or action.endswith("_handoff"):
+                    self.budget.record_handoff(from_agent or "system", agent)
+            except BudgetExceeded as exc:
+                self.audit.write(
+                    "agent_budget_exceeded",
+                    trace_id=self.trace_id,
+                    kind=exc.kind,
+                    detail=str(exc),
+                )
+                raise
         if len(self.events) >= self.MAX_EVENTS:
             self.audit.write(
                 "agent_budget_exceeded",
@@ -217,7 +235,8 @@ class _ProposalAgent:
     allowed_intents: frozenset[Intent] = frozenset()
 
     def propose(self, parsed: ParsedIntent, session: Session, operator: str,
-                role: str, trace_id: str) -> ActionProposal:
+                role: str, trace_id: str,
+                allowed_warehouses: tuple[str, ...] | None = None) -> ActionProposal:
         if parsed.intent not in self.allowed_intents:
             raise PermissionError(f"{self.name} 不允许处理 {parsed.intent.value}")
         if parsed.missing:
@@ -232,6 +251,7 @@ class _ProposalAgent:
             role=role,
             operator=operator,
             agent=self.name,
+            warehouses=allowed_warehouses,
         )
 
 
@@ -256,9 +276,17 @@ class RiskControlAgent:
         self.audit = audit
 
     def approve(self, proposal: ActionProposal, session: Session,
-                *, raw: str = "") -> tuple[RiskDecision, ApprovedProposal | None]:
+                *, raw: str = "",
+                allowed_warehouses: tuple[str, ...] | None | object = _SCOPE_UNSET
+                ) -> tuple[RiskDecision, ApprovedProposal | None]:
         parsed = ParsedIntent(intent=proposal.intent, slots=dict(proposal.slots))
-        decision = self.gate.precheck(parsed, proposal.role)
+        scope = (
+            proposal.warehouses
+            if allowed_warehouses is _SCOPE_UNSET
+            else allowed_warehouses
+        )
+        decision = self.gate.precheck(parsed, proposal.role, scope)
+        warehouses = list(required_warehouses(proposal.intent, proposal.slots))
         self.audit.write(
             "risk",
             session=proposal.session_id,
@@ -266,6 +294,7 @@ class RiskControlAgent:
             proposal_id=proposal.proposal_id,
             agent=self.name,
             decision=decision.as_dict(),
+            warehouses=warehouses,
         )
 
         if decision.decision is Decision.NEED_APPROVAL:
@@ -286,11 +315,13 @@ class RiskControlAgent:
             session.pending_ticket = ticket_id
             self.audit.write(
                 "approval_required",
+                critical=True,
                 session=proposal.session_id,
                 trace_id=proposal.trace_id,
                 proposal_id=proposal.proposal_id,
                 ticket=ticket_id,
                 reasons=decision.reasons,
+                warehouses=warehouses,
             )
 
         if decision.decision is Decision.ALLOW:
@@ -298,18 +329,29 @@ class RiskControlAgent:
         return decision, None
 
     def recheck_approved_ticket(
-            self, proposal: ActionProposal) -> tuple[RiskDecision, ApprovedProposal | None]:
+            self, proposal: ActionProposal,
+            allowed_warehouses: tuple[str, ...] | None | object = _SCOPE_UNSET,
+    ) -> tuple[RiskDecision, ApprovedProposal | None]:
         """人工审批后按最高配额再次核验，但不重复创建工单。"""
+        scope = (
+            proposal.warehouses
+            if allowed_warehouses is _SCOPE_UNSET
+            else allowed_warehouses
+        )
         decision = self.gate.precheck(
-            ParsedIntent(intent=proposal.intent, slots=dict(proposal.slots)), "admin"
+            ParsedIntent(intent=proposal.intent, slots=dict(proposal.slots)),
+            "admin",
+            scope,
         )
         self.audit.write(
             "approval_recheck",
+            critical=True,
             session=proposal.session_id,
             trace_id=proposal.trace_id,
             proposal_id=proposal.proposal_id,
             agent=self.name,
             decision=decision.as_dict(),
+            warehouses=list(required_warehouses(proposal.intent, proposal.slots)),
         )
         if decision.decision is Decision.ALLOW:
             return decision, ApprovedProposal(proposal=proposal, decision=decision)
@@ -357,7 +399,7 @@ class MultiAgentOrchestrator:
     def run_parsed(self, parsed: ParsedIntent, session: Session, text: str,
                    operator: str, role: str, ctx: ToolContext,
                    invoke: ToolInvoker) -> MultiAgentOutcome:
-        trace = TraceRecorder(self.audit)
+        trace = TraceRecorder(self.audit, ctx.budget)
         trace.add("orchestrator_agent", "request_received", "ok",
                   from_agent="user", detail=f"intent={parsed.intent.value}")
 
@@ -406,7 +448,10 @@ class MultiAgentOrchestrator:
         proposal_agent = self._proposal_agent(parsed.intent)
         trace.add(proposal_agent.name, "handoff", "ok",
                   from_agent="orchestrator_agent", detail=parsed.intent.value)
-        proposal = proposal_agent.propose(parsed, session, operator, role, trace.trace_id)
+        proposal = proposal_agent.propose(
+            parsed, session, operator, role, trace.trace_id,
+            allowed_warehouses=ctx.warehouses,
+        )
         trace.add(proposal_agent.name, "proposal_created", "ok",
                   from_agent="orchestrator_agent", detail=proposal.proposal_id)
         return self.run_proposal(
@@ -422,22 +467,28 @@ class MultiAgentOrchestrator:
                      path_source: str = "multi_rule",
                      agents: list[str] | None = None,
                      raw: str = "") -> MultiAgentOutcome:
-        trace = trace or TraceRecorder(self.audit)
+        trace = trace or TraceRecorder(self.audit, ctx.budget)
         agents = list(agents or ["orchestrator_agent", proposal.agent])
         trace.add("risk_control_agent", "handoff", "ok",
                   from_agent=proposal.agent, detail=proposal.proposal_id)
         decision, approved = self.risk_agent.approve(
-            proposal, session, raw=raw)
+            proposal, session, raw=raw,
+            allowed_warehouses=ctx.warehouses,
+        )
         agents.append("risk_control_agent")
         trace.add("risk_control_agent", "decision", decision.decision.value,
                   detail="; ".join(decision.reasons))
 
-        if decision.decision is Decision.REJECT:
+        if decision.decision in {Decision.REJECT, Decision.FORBIDDEN}:
             payload = {
                 "tool": TOOL_BY_INTENT[proposal.intent],
                 "intent": proposal.intent.value,
                 "slots": proposal.slots,
-                "status": "blocked",
+                "status": (
+                    "forbidden"
+                    if decision.decision is Decision.FORBIDDEN
+                    else "blocked"
+                ),
                 "reasons": decision.reasons,
                 "risk": decision.as_dict(),
                 "trace_id": trace.trace_id,
@@ -471,7 +522,7 @@ class MultiAgentOrchestrator:
                              session: Session, operator: str, role: str,
                              ctx: ToolContext, invoke: ToolInvoker,
                              *, raw: str = "") -> MultiAgentOutcome:
-        trace = TraceRecorder(self.audit)
+        trace = TraceRecorder(self.audit, ctx.budget)
         trace.add("orchestrator_agent", "model_resolution", "ok",
                   from_agent="user", detail=f"model_payload={payload.get('status')}")
 
@@ -488,6 +539,7 @@ class MultiAgentOrchestrator:
                 role=role,
                 operator=operator,
                 agent=self._proposal_agent(intent).name,
+                warehouses=ctx.warehouses,
             )
             trace.add(proposal.agent, "proposal_created", "ok",
                       from_agent="orchestrator_agent", detail=proposal.proposal_id)
@@ -518,7 +570,7 @@ class MultiAgentOrchestrator:
             session: Session, operator: str, approver: str, role: str,
             ctx: ToolContext, invoke: ToolInvoker, *,
             requested_by_agent: str = "") -> MultiAgentOutcome:
-        trace = TraceRecorder(self.audit)
+        trace = TraceRecorder(self.audit, ctx.budget)
         proposal_agent = requested_by_agent or self._proposal_agent(intent).name
         proposal = ActionProposal(
             proposal_id=f"P{uuid.uuid4().hex[:10].upper()}",
@@ -530,6 +582,7 @@ class MultiAgentOrchestrator:
             role=role,
             operator=operator,
             agent=proposal_agent,
+            warehouses=ctx.warehouses,
         )
         agents = ["orchestrator_agent", proposal_agent]
         trace.add("orchestrator_agent", "approval_received", "ok",
@@ -538,7 +591,9 @@ class MultiAgentOrchestrator:
         trace.add("risk_control_agent", "approval_recheck", "started",
                   from_agent="orchestrator_agent", detail=proposal.proposal_id)
         agents.append("risk_control_agent")
-        decision, approved = self.risk_agent.recheck_approved_ticket(proposal)
+        decision, approved = self.risk_agent.recheck_approved_ticket(
+            proposal, allowed_warehouses=ctx.warehouses
+        )
         trace.add("risk_control_agent", "approval_recheck",
                   decision.decision.value, detail="; ".join(decision.reasons))
         if approved is None:
@@ -546,7 +601,11 @@ class MultiAgentOrchestrator:
                 "tool": TOOL_BY_INTENT[intent],
                 "intent": intent.value,
                 "slots": slots,
-                "status": "blocked",
+                "status": (
+                    "forbidden"
+                    if decision.decision is Decision.FORBIDDEN
+                    else "blocked"
+                ),
                 "reasons": decision.reasons,
                 "risk": decision.as_dict(),
                 "ticket_id": ticket_id,
@@ -577,6 +636,19 @@ def build_resolution_tools(ctx: ToolContext):
     """模型只能读取库存或生成写提案，不能直接执行写操作。"""
     store = ctx.store
 
+    def charge_tool(tool_name: str) -> str | None:
+        if ctx.budget is None:
+            return None
+        try:
+            ctx.budget.record_tool_call(tool_name)
+        except BudgetExceeded as exc:
+            return _json({
+                "tool": tool_name,
+                "status": "error",
+                "message": str(exc),
+            })
+        return None
+
     class KnowledgeSearchInput(BaseModel):
         query: str = Field(min_length=1, max_length=500,
                            description="要查询的制度、流程、规则或操作问题")
@@ -587,6 +659,9 @@ def build_resolution_tools(ctx: ToolContext):
           description="检索本地仓储制度、操作流程、审批规则和使用说明，返回带来源的知识片段。只读操作。",
           args_schema=KnowledgeSearchInput)
     def search_knowledge(query: str, top_k: int = 3) -> str:
+        exceeded = charge_tool("search_knowledge")
+        if exceeded:
+            return exceeded
         if ctx.knowledge is None:
             return _json({"tool": "search_knowledge", "intent": Intent.KNOWLEDGE.value,
                           "status": "error", "message": "知识库未配置"})
@@ -597,6 +672,9 @@ def build_resolution_tools(ctx: ToolContext):
           args_schema=TransferInput)
     def propose_transfer(sku: str, from_wh: str, to_wh: str, qty: int,
                          batch: str | None = None) -> str:
+        exceeded = charge_tool("create_transfer")
+        if exceeded:
+            return exceeded
         slots = {"sku": _resolve_sku(store, sku), "from_wh": _norm_wh(from_wh),
                  "to_wh": _norm_wh(to_wh), "qty": int(qty), "batch": batch}
         if not slots["sku"]:
@@ -611,6 +689,9 @@ def build_resolution_tools(ctx: ToolContext):
           args_schema=OutboundInput)
     def propose_outbound(sku: str, warehouse: str, qty: int,
                          batch: str | None = None) -> str:
+        exceeded = charge_tool("create_outbound")
+        if exceeded:
+            return exceeded
         slots = {"sku": _resolve_sku(store, sku), "warehouse": _norm_wh(warehouse),
                  "qty": int(qty), "batch": batch}
         if not slots["sku"]:
@@ -625,6 +706,9 @@ def build_resolution_tools(ctx: ToolContext):
           args_schema=InboundInput)
     def propose_inbound(sku: str, warehouse: str, qty: int, batch: str | None = None,
                         exp_days: int = 180) -> str:
+        exceeded = charge_tool("create_inbound")
+        if exceeded:
+            return exceeded
         slots = {"sku": _resolve_sku(store, sku), "warehouse": _norm_wh(warehouse),
                  "qty": int(qty), "batch": batch, "exp_days": int(exp_days)}
         if not slots["sku"]:
@@ -638,6 +722,9 @@ def build_resolution_tools(ctx: ToolContext):
           description="生成盘点调账提案，不执行库存变更。",
           args_schema=ProposedStocktakeInput)
     def propose_stocktake(warehouse: str, sku: str, counted_qty: int) -> str:
+        exceeded = charge_tool("run_stocktake")
+        if exceeded:
+            return exceeded
         slots = {"warehouse": _norm_wh(warehouse),
                  "sku": _resolve_sku(store, sku),
                  "counted_qty": int(counted_qty)}
@@ -652,14 +739,31 @@ def build_resolution_tools(ctx: ToolContext):
           description="查询库存，按批次展开并含效期。只读操作。",
           args_schema=QueryStockInput)
     def query_stock(sku: str | None = None, warehouse: str | None = None) -> str:
+        exceeded = charge_tool("query_stock")
+        if exceeded:
+            return exceeded
         sku_code = _resolve_sku(store, sku)
         wh = _norm_wh(warehouse)
         if sku and not sku_code:
             return _json({"tool": "query_stock", "intent": Intent.QUERY_STOCK.value,
                           "status": "error", "message": f"无法识别商品：{sku}"})
         slots = {"sku": sku_code, "warehouse": wh}
+        if ctx.warehouses is not None and not ctx.warehouses:
+            return _json({
+                "tool": "query_stock", "intent": Intent.QUERY_STOCK.value,
+                "slots": slots, "status": "forbidden",
+                "reasons": ["当前账号未分配任何仓库权限"],
+            })
+        if warehouse and not warehouse_allowed(ctx.warehouses, wh):
+            return _json({
+                "tool": "query_stock", "intent": Intent.QUERY_STOCK.value,
+                "slots": slots, "status": "forbidden",
+                "reasons": [f"无权访问仓库：{wh}"],
+            })
         rows = []
         for line in store.lines(slots["sku"], slots["warehouse"]):
+            if not warehouse_allowed(ctx.warehouses, line.warehouse):
+                continue
             info = store.sku_info(line.sku)
             days = line.days_to_expire()
             rows.append({
@@ -679,9 +783,20 @@ def build_resolution_tools(ctx: ToolContext):
           description="扫描临期批次和低库存商品。只读操作。",
           args_schema=AlertInput)
     def stock_alert(days: int = config.EXPIRY_WARN_DAYS) -> str:
+        exceeded = charge_tool("stock_alert")
+        if exceeded:
+            return exceeded
+        if ctx.warehouses is not None and not ctx.warehouses:
+            return _json({
+                "tool": "stock_alert", "intent": Intent.ALERT.value,
+                "status": "forbidden",
+                "reasons": ["当前账号未分配任何仓库权限"],
+            })
         expiring = []
         totals: dict[tuple[str, str], int] = {}
         for line in store.lines():
+            if not warehouse_allowed(ctx.warehouses, line.warehouse):
+                continue
             totals[(line.sku, line.warehouse)] = (
                 totals.get((line.sku, line.warehouse), 0) + line.qty
             )

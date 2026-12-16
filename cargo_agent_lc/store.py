@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -56,6 +57,9 @@ class Store:
         self.moves: list[MoveRecord] = []
         self.approvals: dict[str, dict] = {}
         self.idem: dict[str, dict] = {}
+        # 原子幂等占位：processing / completed / failed。completed 的结果同时
+        # 保留在 self.idem，兼容旧快照和既有 idem_get/idem_put 接口。
+        self.idem_states: dict[str, dict] = {}
         self.snapshot_path = Path(snapshot_path) if snapshot_path else None
         self.session_memory = None  # 由上层 attach，用于把会话历史一并纳入快照
         self._snapshot_sessions: list[dict] = []
@@ -185,6 +189,7 @@ class Store:
                 "orders": self.orders,
                 "approvals": self.approvals,
                 "idem": self.idem,
+                "idem_states": self.idem_states,
                 "moves": [m.__dict__ for m in self.moves[-config.MOVES_MAX_ENTRIES:]],
                 "sessions": self.session_memory.dump() if self.session_memory else [],
                 "seq": {"move": self._move_seq, "order": self._order_seq, "next": True},
@@ -214,6 +219,18 @@ class Store:
             self.orders = data.get("orders", {})
             self.approvals = data.get("approvals", {})
             self.idem = data.get("idem", {})
+            self.idem_states = {
+                str(key): dict(value)
+                for key, value in (data.get("idem_states") or {}).items()
+                if isinstance(value, dict)
+            }
+            for key, payload in self.idem.items():
+                if key not in self.idem_states and isinstance(payload, dict):
+                    self.idem_states[key] = {
+                        "status": "completed",
+                        "ts": float(payload.get("ts", 0.0)),
+                        "updated_at": float(payload.get("ts", 0.0)),
+                    }
             self.moves = [MoveRecord(**m) for m in data.get("moves", [])]
             seq = data.get("seq") or {}
             try:
@@ -406,9 +423,141 @@ class Store:
     def idem_put(self, key: str, payload: dict) -> None:
         with self._lock:
             self.idem[key] = payload
-            if len(self.idem) > config.IDEM_MAX_ENTRIES:  # FIFO 淘汰最旧的指纹
-                for k in list(self.idem)[:len(self.idem) - config.IDEM_MAX_ENTRIES]:
-                    self.idem.pop(k, None)
+            now = float(payload.get("ts", time.time()))
+            self.idem_states[key] = {
+                "status": "completed",
+                "ts": now,
+                "updated_at": now,
+                "owner": None,
+                "lease_until": None,
+            }
+            self._prune_idem_locked(now)
+
+    def idem_claim(
+        self,
+        key: str,
+        owner: str,
+        now: float | None = None,
+        lease_seconds: int | None = None,
+    ) -> tuple[str, dict | None]:
+        """原子认领幂等键。
+
+        返回 (state, payload)：
+        - replayed：窗口内已完成，payload 为首次结果
+        - processing：已有请求正在执行，payload 包含 lease_until
+        - claimed：本次请求获得执行权
+        """
+        current = time.time() if now is None else float(now)
+        lease = (
+            config.IDEM_PROCESSING_LEASE_SECONDS
+            if lease_seconds is None
+            else max(1, int(lease_seconds))
+        )
+        with self._lock:
+            cached = self.idem.get(key)
+            if isinstance(cached, dict):
+                cached_at = float(cached.get("ts", 0.0))
+                if current - cached_at <= config.IDEM_WINDOW_SECONDS:
+                    return "replayed", dict(cached)
+                self.idem.pop(key, None)
+
+            state = self.idem_states.get(key)
+            if isinstance(state, dict):
+                status = state.get("status")
+                lease_until = float(state.get("lease_until") or 0.0)
+                if status == "processing" and lease_until > current:
+                    return "processing", dict(state)
+                if status == "completed":
+                    completed_at = float(state.get("ts") or 0.0)
+                    if current - completed_at <= config.IDEM_WINDOW_SECONDS:
+                        # completed 但缓存因上限被淘汰时，返回明确的重复状态，
+                        # 避免在窗口内再次执行同一动作。
+                        return "processing", {
+                            **state,
+                            "reason": "completed_result_evicted",
+                        }
+                # failed 或租约超时的 processing 允许重新认领。
+
+            self.idem_states[key] = {
+                "status": "processing",
+                "owner": owner,
+                "claimed_at": current,
+                "updated_at": current,
+                "lease_until": current + lease,
+            }
+            self._prune_idem_locked(current)
+            self._autosave()
+            return "claimed", None
+
+    def idem_complete(
+        self,
+        key: str,
+        owner: str,
+        payload: dict,
+        now: float | None = None,
+    ) -> bool:
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            state = self.idem_states.get(key)
+            if not isinstance(state, dict) or state.get("owner") != owner:
+                return False
+            payload = {**payload, "ts": current}
+            self.idem[key] = payload
+            self.idem_states[key] = {
+                "status": "completed",
+                "owner": owner,
+                "ts": current,
+                "updated_at": current,
+                "lease_until": None,
+            }
+            self._prune_idem_locked(current)
+            self._autosave()
+            return True
+
+    def idem_fail(
+        self,
+        key: str,
+        owner: str,
+        error: str = "",
+        now: float | None = None,
+    ) -> bool:
+        """释放失败占位；下一次同键请求可以立即重试。"""
+        current = time.time() if now is None else float(now)
+        with self._lock:
+            state = self.idem_states.get(key)
+            if not isinstance(state, dict) or state.get("owner") != owner:
+                return False
+            state.update({
+                "status": "failed",
+                "error": str(error)[:500],
+                "updated_at": current,
+                "lease_until": None,
+            })
+            self.idem_states[key] = state
+            self._prune_idem_locked(current)
+            self._autosave()
+            return True
+
+    def _prune_idem_locked(self, now: float) -> None:
+        if len(self.idem) > config.IDEM_MAX_ENTRIES:
+            for old_key in list(self.idem)[:len(self.idem) - config.IDEM_MAX_ENTRIES]:
+                self.idem.pop(old_key, None)
+        if len(self.idem_states) <= config.IDEM_STATE_MAX_ENTRIES:
+            return
+        removable = [
+            (float(state.get("updated_at") or 0.0), key)
+            for key, state in self.idem_states.items()
+            if state.get("status") == "failed"
+            or (
+                state.get("status") == "completed"
+                and now - float(state.get("ts") or 0.0) > config.IDEM_WINDOW_SECONDS
+            )
+        ]
+        removable.sort()
+        for _, key in removable:
+            self.idem_states.pop(key, None)
+            if len(self.idem_states) <= config.IDEM_STATE_MAX_ENTRIES:
+                break
 
     def create_ticket(self, payload: dict) -> str:
         with self._lock:

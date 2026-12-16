@@ -17,6 +17,7 @@ if __package__ in (None, ""):
     __package__ = "cargo_agent_lc"
 
 from . import config
+from .authorization import unauthorized_warehouses
 from .models import Decision, Intent, ParsedIntent, RiskCheck, RiskDecision
 from .store import WAREHOUSES, Store
 
@@ -28,7 +29,12 @@ class RiskGate:
         self.store = store
 
     # ------------------------------------------------------------------ 前置
-    def precheck(self, parsed: ParsedIntent, role: str = config.DEFAULT_ROLE) -> RiskDecision:
+    def precheck(
+        self,
+        parsed: ParsedIntent,
+        role: str = config.DEFAULT_ROLE,
+        allowed_warehouses: tuple[str, ...] | None = None,
+    ) -> RiskDecision:
         intent, slots = parsed.intent, parsed.slots
         checks: list[RiskCheck] = []
         reasons: list[str] = []
@@ -54,6 +60,17 @@ class RiskGate:
         sku = slots.get("sku")
         qty = slots.get("qty")
         impact_qty = qty
+
+        denied = unauthorized_warehouses(
+            allowed_warehouses, intent, slots
+        )
+        if denied:
+            add(
+                "仓库授权",
+                False,
+                "block",
+                "无权访问仓库：" + "、".join(denied),
+            )
 
         if sku and sku not in self.store.catalog:
             add("商品存在性", False, "block", f"商品 {sku} 不在主数据中，已阻断")
@@ -135,7 +152,9 @@ class RiskGate:
                 add("效期优先", False, "warn",
                     f"该仓存在临期批次 {batch_desc}，将按 FEFO 优先出库")
 
-        if hard_block:
+        if denied:
+            decision = Decision.FORBIDDEN
+        elif hard_block:
             decision = Decision.REJECT
         elif need_approval:
             decision = Decision.NEED_APPROVAL

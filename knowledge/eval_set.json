@@ -1,0 +1,54 @@
+[
+  {
+    "id": "no-stock",
+    "query": "库存不足怎么处理",
+    "answerable": true,
+    "expected_sources": ["常见问题.md"],
+    "expected_terms": ["库存不足"]
+  },
+  {
+    "id": "fefo",
+    "query": "FEFO 是什么规则",
+    "answerable": true,
+    "expected_sources": ["仓储操作规范.md"],
+    "expected_terms": ["FEFO"]
+  },
+  {
+    "id": "idempotency",
+    "query": "为什么重复提交没有再次扣减",
+    "answerable": true,
+    "expected_sources": ["常见问题.md"],
+    "expected_terms": ["重复"]
+  },
+  {
+    "id": "transfer-approval",
+    "query": "调拨需要哪些审批",
+    "answerable": true,
+    "expected_sources": ["审批与安全规则.md", "仓储操作规范.md", "系统使用说明.md", "常见问题.md"],
+    "expected_terms": ["审批"]
+  },
+  {
+    "id": "stocktake-adjust",
+    "query": "盘点后什么时候才调整库存",
+    "answerable": true,
+    "expected_sources": ["仓储操作规范.md", "系统使用说明.md"],
+    "expected_terms": ["盘点"]
+  },
+  {
+    "id": "approval-recheck",
+    "query": "主管审批时为什么要重新检查库存",
+    "answerable": true,
+    "expected_sources": ["审批与安全规则.md"],
+    "expected_terms": ["复核"]
+  },
+  {
+    "id": "no-answer-1",
+    "query": "量子传送机的维修步骤",
+    "answerable": false
+  },
+  {
+    "id": "no-answer-2",
+    "query": "公司年会抽奖地点在哪里",
+    "answerable": false
+  }
+]

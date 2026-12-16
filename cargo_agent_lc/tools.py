@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -29,6 +30,8 @@ if __package__ in (None, ""):
 
 from . import config
 from .audit import AuditLog
+from .authorization import required_warehouses, warehouse_allowed
+from .budget import RequestBudget
 from .memory import SessionMemory
 from .models import Decision, Intent, ParsedIntent
 from .risk import RiskGate
@@ -58,6 +61,8 @@ class ToolContext:
     session_id: str = "default"
     role: str = config.DEFAULT_ROLE
     knowledge: Any = None
+    warehouses: tuple[str, ...] | None = None
+    budget: RequestBudget | None = None
 
 
 # --------------------------------------------------------------------- 工具函数
@@ -93,33 +98,86 @@ def _json(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _forbidden_payload(
+    tool_name: str,
+    intent: Intent,
+    slots: dict,
+    denied: tuple[str, ...],
+) -> str:
+    return _json({
+        "tool": tool_name,
+        "intent": intent.value,
+        "slots": slots,
+        "status": "forbidden",
+        "reasons": ["无权访问仓库：" + "、".join(denied)],
+        "message": "仓库访问越权",
+    })
+
+
 # --------------------------------------------------------------------- 写入咽喉
 def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
                    params: dict, execute: Callable[[], dict]) -> str:
     fp = fingerprint(intent.value, params)
     key = f"{ctx.session_id}:{fp}"
     session = ctx.memory.get(ctx.session_id)
+    event_warehouses = list(required_warehouses(intent, params))
 
-    cached = ctx.store.idem_get(key)
-    cached_at = float(cached.get("ts", 0)) if cached else 0.0
-    # 以持久化缓存中的时间戳为准：进程重启和多实例共享 PG 时仍能正确去重。
-    if cached and time.time() - cached_at <= config.IDEM_WINDOW_SECONDS:
+    owner = uuid.uuid4().hex
+    claim, cached = ctx.store.idem_claim(
+        key,
+        owner,
+        time.time(),
+        config.IDEM_PROCESSING_LEASE_SECONDS,
+    )
+    if claim == "replayed" and cached:
         ctx.audit.write("idempotent_replay", session=ctx.session_id,
                         operator=ctx.operator, operator_id=ctx.operator_id,
-                        role=ctx.role,
-                        fingerprint=fp, order=cached.get("order_no"))
+                        role=ctx.role, tool=tool_name,
+                        fingerprint=fp, order=cached.get("order_no"),
+                        warehouses=event_warehouses)
         replay = dict(cached["payload"])
         replay["status"] = "replayed"
         return _json(replay)
+    if claim == "processing":
+        lease_until = float((cached or {}).get("lease_until") or 0.0)
+        retry_after = max(1, int(lease_until - time.time()) + 1)
+        ctx.audit.write("idempotent_processing", session=ctx.session_id,
+                        operator=ctx.operator, operator_id=ctx.operator_id,
+                        role=ctx.role, tool=tool_name, fingerprint=fp,
+                        warehouses=event_warehouses)
+        return _json({
+            "tool": tool_name,
+            "intent": intent.value,
+            "slots": params,
+            "status": "processing",
+            "replayed": True,
+            "retry_after_seconds": retry_after,
+            "message": "相同操作正在处理中，请勿重复提交",
+        })
 
     parsed = ParsedIntent(intent=intent, slots=dict(params))
-    decision = ctx.gate.precheck(parsed, ctx.role)
-    risk = decision.as_dict()
-    ctx.audit.write("risk", session=ctx.session_id, operator=ctx.operator,
-                    operator_id=ctx.operator_id, role=ctx.role,
-                    tool=tool_name, decision=risk)
+    try:
+        decision = ctx.gate.precheck(parsed, ctx.role, ctx.warehouses)
+        risk = decision.as_dict()
+        ctx.audit.write("risk", session=ctx.session_id, operator=ctx.operator,
+                        operator_id=ctx.operator_id, role=ctx.role,
+                        tool=tool_name, decision=risk,
+                        warehouses=event_warehouses)
+    except Exception as exc:
+        ctx.store.idem_fail(key, owner, f"precheck_error:{type(exc).__name__}")
+        raise
 
+    if decision.decision is Decision.FORBIDDEN:
+        ctx.store.idem_fail(key, owner, "forbidden")
+        ctx.audit.write("warehouse_forbidden", session=ctx.session_id,
+                        operator=ctx.operator, operator_id=ctx.operator_id,
+                        role=ctx.role, tool=tool_name,
+                        reasons=decision.reasons)
+        return _json({"tool": tool_name, "intent": intent.value, "slots": params,
+                      "status": "forbidden", "reasons": decision.reasons,
+                      "risk": risk})
     if decision.decision is Decision.REJECT:
+        ctx.store.idem_fail(key, owner, "blocked")
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
                       "status": "blocked", "reasons": decision.reasons, "risk": risk})
     if decision.decision is Decision.NEED_APPROVAL:
@@ -130,39 +188,94 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
             "reasons": decision.reasons, "tool": tool_name,
         })
         session.pending_ticket = ticket_id
-        ctx.audit.write("approval_required", session=ctx.session_id, ticket=ticket_id,
-                        operator=ctx.operator, operator_id=ctx.operator_id,
-                        role=ctx.role,
-                        reasons=decision.reasons)
+        try:
+            ctx.audit.write("approval_required", session=ctx.session_id, ticket=ticket_id,
+                            critical=True,
+                            operator=ctx.operator, operator_id=ctx.operator_id,
+                            role=ctx.role,
+                            reasons=decision.reasons,
+                            warehouses=event_warehouses)
+        except Exception:
+            ctx.store.idem_fail(key, owner, "audit_unavailable")
+            raise
+        ctx.store.idem_fail(key, owner, "need_approval")
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
                       "status": "need_approval", "ticket_id": ticket_id,
                       "reasons": decision.reasons, "risk": risk})
 
+    # 关键写入意图先落审计，再执行库存变动；若主/回退审计都不可用，
+    # AuditWriteError 会阻断写入，避免业务成功但完全无记录。
+    try:
+        ctx.audit.write(
+            "write_started",
+            critical=True,
+            session=ctx.session_id,
+            operator=ctx.operator,
+            operator_id=ctx.operator_id,
+            role=ctx.role,
+            tool=tool_name,
+            intent=intent.value,
+            slots=params,
+            fingerprint=fp,
+            warehouses=event_warehouses,
+        )
+    except Exception:
+        ctx.store.idem_fail(key, owner, "audit_unavailable")
+        raise
     try:
         data = execute()
     except InsufficientStock as exc:
+        ctx.store.idem_fail(key, owner, str(exc))
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
                       "status": "error", "message": str(exc)})
     except (TypeError, ValueError) as exc:
+        ctx.store.idem_fail(key, owner, f"参数不合法：{exc}")
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
                       "status": "error", "message": f"参数不合法：{exc}"})
     except Exception as exc:  # 兜底：任何异常都不允许让 agent 图直接崩掉
+        ctx.store.idem_fail(key, owner, f"{type(exc).__name__}: {exc}")
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
                       "status": "error", "message": f"系统异常：{type(exc).__name__}: {exc}"})
 
     verify = ctx.gate.verify_write(intent, params, data)
     ctx.audit.write("verify", session=ctx.session_id, operator=ctx.operator,
                     operator_id=ctx.operator_id, role=ctx.role, tool=tool_name,
-                    passed=verify["passed"], checks=verify["checks"])
+                    critical=True, passed=verify["passed"], checks=verify["checks"],
+                    warehouses=event_warehouses)
     ctx.audit.write("tool_call", session=ctx.session_id, operator=ctx.operator,
                     operator_id=ctx.operator_id, role=ctx.role,
-                    tool=tool_name, order=data.get("order_no"))
+                    critical=True, tool=tool_name, order=data.get("order_no"),
+                    warehouses=event_warehouses, status="done")
     warnings = [c.detail for c in decision.checks if not c.passed and c.level == "warn"]
     payload = {"tool": tool_name, "intent": intent.value, "slots": params,
                "status": "done", "data": data, "verify": verify,
                "warnings": warnings, "order_no": data.get("order_no"), "risk": risk}
-    ctx.store.idem_put(key, {"ts": time.time(), "order_no": data.get("order_no"),
-                             "payload": payload})
+    completed = ctx.store.idem_complete(
+        key,
+        owner,
+        {"order_no": data.get("order_no"), "payload": payload},
+        time.time(),
+    )
+    if not completed:
+        ctx.audit.write(
+            "idempotency_owner_lost",
+            critical=True,
+            session=ctx.session_id,
+            operator=ctx.operator,
+            operator_id=ctx.operator_id,
+            role=ctx.role,
+            tool=tool_name,
+            order=data.get("order_no"),
+            fingerprint=fp,
+        )
+        return _json({
+            "tool": tool_name,
+            "intent": intent.value,
+            "slots": params,
+            "status": "error",
+            "message": "库存已经写入，但幂等结果确认失败，请立即核查该单据",
+            "order_no": data.get("order_no"),
+        })
     ctx.memory.mark_fingerprint(session, fp)
     return _json(payload)
 
@@ -240,8 +353,21 @@ def build_tools(ctx: ToolContext) -> list[StructuredTool]:
         if warehouse and wh not in WAREHOUSES:
             return _json({"tool": "query_stock", "intent": Intent.QUERY_STOCK.value,
                           "status": "error", "message": f"仓库不存在：{warehouse}"})
-        rows = [_line_payload(line, store.sku_info(line.sku))
-                for line in store.lines(sku_code, wh)]
+        if ctx.warehouses is not None and not ctx.warehouses:
+            return _forbidden_payload(
+                "query_stock", Intent.QUERY_STOCK,
+                {"sku": sku_code, "warehouse": wh}, ("全部仓库",),
+            )
+        if warehouse and not warehouse_allowed(ctx.warehouses, wh):
+            return _forbidden_payload(
+                "query_stock", Intent.QUERY_STOCK,
+                {"sku": sku_code, "warehouse": wh}, (wh or "",),
+            )
+        rows = [
+            _line_payload(line, store.sku_info(line.sku))
+            for line in store.lines(sku_code, wh)
+            if warehouse_allowed(ctx.warehouses, line.warehouse)
+        ]
         totals: dict[str, int] = {}
         for row in rows:
             totals[row["sku"]] = totals.get(row["sku"], 0) + row["qty"]
@@ -252,9 +378,15 @@ def build_tools(ctx: ToolContext) -> list[StructuredTool]:
     @tool("stock_alert", description="扫描临期批次和低于安全库存的商品。只读操作。",
           args_schema=AlertInput)
     def stock_alert(days: int = config.EXPIRY_WARN_DAYS) -> str:
+        if ctx.warehouses is not None and not ctx.warehouses:
+            return _forbidden_payload(
+                "stock_alert", Intent.ALERT, {"days": int(days)}, ("全部仓库",)
+            )
         expiring, low = [], []
         totals_by_stock: dict[tuple[str, str], int] = {}
         for line in store.lines():
+            if not warehouse_allowed(ctx.warehouses, line.warehouse):
+                continue
             key = (line.sku, line.warehouse)
             totals_by_stock[key] = totals_by_stock.get(key, 0) + line.qty
             if line.qty <= 0:
@@ -343,6 +475,16 @@ def build_tools(ctx: ToolContext) -> list[StructuredTool]:
                           "status": "error", "message": f"无法识别商品：{sku}"})
         if counted is None:
             # 只读盘点清单不应进入写入咽喉，也不应占用幂等指纹。
+            if ctx.warehouses is not None and not ctx.warehouses:
+                return _forbidden_payload(
+                    "run_stocktake", Intent.STOCKTAKE,
+                    {"warehouse": wh, "sku": sku_code}, ("全部仓库",),
+                )
+            if not warehouse_allowed(ctx.warehouses, wh):
+                return _forbidden_payload(
+                    "run_stocktake", Intent.STOCKTAKE,
+                    {"warehouse": wh, "sku": sku_code}, (wh,),
+                )
             rows = [_line_payload(line, store.sku_info(line.sku))
                     for line in store.lines(sku_code, wh)]
             return _json({"tool": "run_stocktake", "intent": Intent.STOCKTAKE.value,

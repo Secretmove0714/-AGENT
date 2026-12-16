@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from datetime import date, datetime, timedelta
 
@@ -31,80 +32,16 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     __package__ = "cargo_agent_lc"
 
-from .config import IDEM_MAX_ENTRIES, MOVES_MAX_ENTRIES
+from .config import (
+    IDEM_MAX_ENTRIES,
+    IDEM_PROCESSING_LEASE_SECONDS,
+    IDEM_WINDOW_SECONDS,
+)
 from .memory import SessionMemory
-from .models import MoveRecord, SkuInfo, StockLine
+from .migrations import auto_migrate_postgres
+from .models import SkuInfo, StockLine
 from .seed_data import SEED_CATALOG, SEED_LINES
 from .store import InsufficientStock, WAREHOUSES
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS sku_catalog (
-    sku        text PRIMARY KEY,
-    name       text NOT NULL,
-    unit       text NOT NULL,
-    price      numeric(12,2) NOT NULL,
-    category   text NOT NULL,
-    match_terms jsonb NOT NULL DEFAULT '[]'
-);
-CREATE TABLE IF NOT EXISTS stock_lines (
-    id        bigserial PRIMARY KEY,
-    sku       text NOT NULL,
-    warehouse text NOT NULL,
-    batch     text NOT NULL,
-    qty       integer NOT NULL DEFAULT 0 CHECK (qty >= 0),
-    prod_date date,
-    exp_date  date,
-    UNIQUE (sku, warehouse, batch)
-);
-CREATE INDEX IF NOT EXISTS idx_stock_lines_sku_wh ON stock_lines (sku, warehouse);
-CREATE TABLE IF NOT EXISTS orders (
-    order_no   text PRIMARY KEY,
-    kind       text NOT NULL,
-    sku        text NOT NULL,
-    from_wh    text NOT NULL DEFAULT '',
-    to_wh      text NOT NULL DEFAULT '',
-    qty        integer NOT NULL,
-    allocation jsonb NOT NULL DEFAULT '[]',
-    status     text NOT NULL DEFAULT 'done',
-    operator   text NOT NULL,
-    created_at text NOT NULL
-);
-CREATE TABLE IF NOT EXISTS moves (
-    move_id  text PRIMARY KEY,
-    order_no text NOT NULL,
-    kind     text NOT NULL,
-    sku      text NOT NULL,
-    batch    text NOT NULL,
-    from_wh  text NOT NULL DEFAULT '',
-    to_wh    text NOT NULL DEFAULT '',
-    qty      integer NOT NULL,
-    operator text NOT NULL,
-    at       text NOT NULL,
-    idem_key text NOT NULL
-);
-CREATE TABLE IF NOT EXISTS approvals (
-    ticket_id  text PRIMARY KEY,
-    status     text NOT NULL,
-    created_at text NOT NULL,
-    payload    jsonb NOT NULL,
-    approver   text,
-    closed_at  text
-);
-CREATE TABLE IF NOT EXISTS idem_cache (
-    idem_key text PRIMARY KEY,
-    ts       double precision NOT NULL,
-    order_no text,
-    payload  jsonb NOT NULL
-);
-CREATE TABLE IF NOT EXISTS seq_counters (
-    name  text PRIMARY KEY,
-    value integer NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions (
-    session_id text PRIMARY KEY,
-    data       jsonb NOT NULL
-);
-"""
 
 
 class PgStore:
@@ -120,8 +57,7 @@ class PgStore:
 
     # ------------------------------------------------------------------ 初始化
     def _init_schema(self) -> None:
-        with self.pool.connection() as conn:
-            conn.execute(_SCHEMA)
+        auto_migrate_postgres(self.pool)
 
     def _seed_if_empty(self, seed: bool) -> None:
         if seed:
@@ -429,22 +365,150 @@ class PgStore:
     # ------------------------------------------------------------------ 幂等 & 审批
     def idem_get(self, key: str) -> dict | None:
         with self.pool.connection() as conn:
-            row = conn.execute("SELECT ts, order_no, payload FROM idem_cache"
+            row = conn.execute("SELECT ts, order_no, payload, status, owner, lease_until"
+                               " FROM idem_cache"
                                " WHERE idem_key=%s", (key,)).fetchone()
-        return {"ts": row[0], "order_no": row[1], "payload": row[2]} if row else None
+        if not row:
+            return None
+        return {
+            "ts": row[0],
+            "order_no": row[1],
+            "payload": row[2],
+            "status": row[3],
+            "owner": row[4],
+            "lease_until": row[5],
+        }
 
     def idem_put(self, key: str, payload: dict) -> None:
         with self.pool.connection() as conn, conn.transaction():
             conn.execute(
-                "INSERT INTO idem_cache (idem_key, ts, order_no, payload) VALUES (%s,%s,%s,%s)"
-                " ON CONFLICT (idem_key) DO UPDATE SET ts=EXCLUDED.ts, payload=EXCLUDED.payload",
+                "INSERT INTO idem_cache"
+                " (idem_key, ts, order_no, payload, status, owner, lease_until, updated_at)"
+                " VALUES (%s,%s,%s,%s,'completed',NULL,NULL,%s)"
+                " ON CONFLICT (idem_key) DO UPDATE SET"
+                " ts=EXCLUDED.ts, order_no=EXCLUDED.order_no, payload=EXCLUDED.payload,"
+                " status='completed', owner=NULL, lease_until=NULL,"
+                " updated_at=EXCLUDED.updated_at, error=NULL",
                 (key, payload.get("ts", 0), payload.get("order_no"),
-                 json.dumps(payload["payload"], ensure_ascii=False)))
+                 json.dumps(payload["payload"], ensure_ascii=False),
+                 float(payload.get("ts", time.time()))))
             # FIFO 淘汰：保留最近的 N 条
             conn.execute(
                 "DELETE FROM idem_cache WHERE idem_key IN ("
-                "  SELECT idem_key FROM idem_cache ORDER BY ts DESC OFFSET %s)",
+                "  SELECT idem_key FROM idem_cache WHERE status='completed'"
+                "  ORDER BY ts DESC OFFSET %s)",
                 (IDEM_MAX_ENTRIES,))
+
+    def idem_claim(
+        self,
+        key: str,
+        owner: str,
+        now: float | None = None,
+        lease_seconds: int | None = None,
+    ) -> tuple[str, dict | None]:
+        """PostgreSQL 行锁原子认领同一幂等键。"""
+        current = time.time() if now is None else float(now)
+        lease = (
+            IDEM_PROCESSING_LEASE_SECONDS
+            if lease_seconds is None
+            else max(1, int(lease_seconds))
+        )
+        with self.pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "INSERT INTO idem_cache"
+                " (idem_key, ts, payload, status, owner, lease_until, updated_at)"
+                " VALUES (%s,%s,'{}'::jsonb,'processing',%s,%s,%s)"
+                " ON CONFLICT (idem_key) DO NOTHING",
+                (key, current, owner, current + lease, current),
+            )
+            row = conn.execute(
+                "SELECT ts, order_no, payload, status, owner, lease_until, error"
+                " FROM idem_cache WHERE idem_key=%s FOR UPDATE",
+                (key,),
+            ).fetchone()
+            if row is None:  # pragma: no cover - INSERT 后必然存在
+                return "claimed", None
+            ts, order_no, payload, status, row_owner, lease_until, error = row
+            if status == "completed":
+                if current - float(ts or 0.0) <= IDEM_WINDOW_SECONDS:
+                    return "replayed", {
+                        "ts": ts,
+                        "order_no": order_no,
+                        "payload": payload,
+                        "status": status,
+                        "owner": row_owner,
+                        "lease_until": lease_until,
+                    }
+            elif status == "processing":
+                if row_owner == owner:
+                    # INSERT 成功创建 processing 行的本次请求，行锁事务内仍由它执行。
+                    return "claimed", None
+                if float(lease_until or 0.0) > current:
+                    return "processing", {
+                        "status": status,
+                        "owner": row_owner,
+                        "lease_until": lease_until,
+                    }
+            elif status == "failed":
+                pass
+            else:
+                return "processing", {
+                    "status": status,
+                    "reason": "unknown_state",
+                }
+
+            conn.execute(
+                "UPDATE idem_cache SET status='processing', owner=%s, lease_until=%s,"
+                " updated_at=%s, error=NULL WHERE idem_key=%s",
+                (owner, current + lease, current, key),
+            )
+            return "claimed", None
+
+    def idem_complete(
+        self,
+        key: str,
+        owner: str,
+        payload: dict,
+        now: float | None = None,
+    ) -> bool:
+        current = time.time() if now is None else float(now)
+        with self.pool.connection() as conn, conn.transaction():
+            row = conn.execute(
+                "UPDATE idem_cache SET ts=%s, order_no=%s, payload=%s,"
+                " status='completed', lease_until=NULL, updated_at=%s, error=NULL"
+                " WHERE idem_key=%s AND owner=%s AND status='processing'"
+                " RETURNING idem_key",
+                (current, payload.get("order_no"),
+                 json.dumps(payload["payload"], ensure_ascii=False),
+                 current, key, owner),
+            ).fetchone()
+            if row is None:
+                return False
+            conn.execute(
+                "DELETE FROM idem_cache WHERE idem_key IN ("
+                " SELECT idem_key FROM idem_cache WHERE status='completed'"
+                " ORDER BY ts DESC OFFSET %s)",
+                (IDEM_MAX_ENTRIES,),
+            )
+            return True
+
+    def idem_fail(
+        self,
+        key: str,
+        owner: str,
+        error: str = "",
+        now: float | None = None,
+    ) -> bool:
+        current = time.time() if now is None else float(now)
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "UPDATE idem_cache SET status='failed', error=%s,"
+                " updated_at=%s, lease_until=NULL"
+                " WHERE idem_key=%s AND owner=%s AND status='processing'"
+                " RETURNING idem_key",
+                (str(error)[:500], current, key, owner),
+            ).fetchone()
+        return row is not None
 
     def create_ticket(self, payload: dict) -> str:
         ticket_id = f"AP{uuid.uuid4().hex[:8].upper()}"

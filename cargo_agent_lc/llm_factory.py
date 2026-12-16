@@ -12,6 +12,7 @@ def build_chat_model():
         from langchain_openai import ChatOpenAI
     except ImportError:  # pragma: no cover
         return None
+    from . import config
     deepseek_key = os.getenv("DEEPSEEK_API_KEY")
     api_key = os.getenv("LLM_API_KEY") or deepseek_key or os.getenv("OPENAI_API_KEY")
     if not api_key:
@@ -25,8 +26,12 @@ def build_chat_model():
             "deepseek-flash" if is_deepseek else "gpt-4o-mini"),
         "api_key": api_key,
         "temperature": 0,
-        "timeout": 30,
+        "timeout": min(30.0, config.REQUEST_MAX_SECONDS),
+        # 重试、退避和熔断统一由 ModelRuntime 管理，关闭 SDK 内部隐式重试。
+        "max_retries": 0,
     }
+    if config.REQUEST_MAX_TOKENS > 0:
+        kwargs["max_tokens"] = min(2048, config.REQUEST_MAX_TOKENS)
     if base_url:
         kwargs["base_url"] = base_url
     try:
