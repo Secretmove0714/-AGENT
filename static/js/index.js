@@ -5,6 +5,7 @@ const sendBtn = $("send");
 let dashboardData = null;
 let historyRequest = 0;
 let currentUser = null;
+let eligibleApprovers = [];
 const MAX_INVENTORY_ROWS = 120;
 
 const STATUS_NAMES = {
@@ -14,6 +15,12 @@ const STATUS_NAMES = {
   blocked: "已阻断",
   replayed: "幂等跳过",
   processing: "处理中",
+  approved: "已通过",
+  review: "待核对",
+  draft: "待确认",
+  duplicate: "疑似重复",
+  cancelled: "已取消草稿",
+  conflict: "会话冲突",
   error: "处理失败",
   rejected: "已驳回"
 };
@@ -121,7 +128,7 @@ function riskRow(item, kind) {
   value.className = `row-value ${kind === "expiry" ? "warn" : "danger"}`;
   if (kind === "expiry") {
     meta.textContent = `${item.warehouse_name} · 批次 ${item.batch}`;
-    value.textContent = item.days_to_expire < 0 ? "已过期" : `剩 ${item.days_to_expire} 天`;
+    value.textContent = item.days_to_expire == null ? "缺效期" : item.days_to_expire < 0 ? "已过期" : `剩 ${item.days_to_expire} 天`;
   } else {
     meta.textContent = `${item.warehouse_name} · 安全线 ${formatNumber(item.safety)}`;
     value.textContent = `缺 ${formatNumber(item.gap)}`;
@@ -130,6 +137,41 @@ function riskRow(item, kind) {
   top.append(info, value);
   row.appendChild(top);
   return row;
+}
+
+function approvalAccess(ticket) {
+  const designated = ticket?.assignment_mode === "designated";
+  const assignedId = ticket?.assigned_approver_id || "";
+  const assignedName = ticket?.assigned_approver_name || "指定主管";
+  const isAssigned = Boolean(
+    designated && currentUser?.user_id && currentUser.user_id === assignedId
+  );
+  const canAct = Boolean(
+    currentUser?.can_approve && (!designated || isAssigned)
+  );
+  let label = "未指定审批人 · 任意有权限主管可处理";
+  if (designated) {
+    if (isAssigned) {
+      label = `指定审批人：${assignedName} · 等待你审批`;
+    } else if (currentUser?.can_approve) {
+      label = `指定审批人：${assignedName} · 仅该主管可处理`;
+    } else {
+      label = `指定审批人：${assignedName}`;
+    }
+  } else if (!currentUser?.can_approve) {
+    label = "等待主管审批";
+  }
+  return { canAct, designated, isAssigned, assignedId, assignedName, label };
+}
+
+function designationBadge(ticket) {
+  const access = approvalAccess(ticket);
+  const badge = document.createElement("span");
+  badge.className =
+    `ticket-designation${access.designated ? " assigned" : ""}` +
+    `${currentUser?.can_approve && !access.canAct ? " readonly" : ""}`;
+  badge.textContent = access.label;
+  return badge;
 }
 
 function renderTicket(ticket) {
@@ -150,20 +192,37 @@ function renderTicket(ticket) {
   info.append(title, meta);
   top.appendChild(info);
   row.appendChild(top);
+  const access = approvalAccess(ticket);
+  row.appendChild(designationBadge(ticket));
+
+  const comment = document.createElement("input");
+  comment.className = "ticket-comment";
+  comment.maxLength = 500;
+  comment.placeholder = "审批意见（驳回时建议填写原因）";
+  comment.setAttribute("aria-label", `工单 ${ticket.ticket_id} 审批意见`);
+  comment.hidden = !access.canAct;
+  row.appendChild(comment);
 
   const actions = document.createElement("div");
   actions.className = "ticket-actions";
   const approve = document.createElement("button");
   approve.className = "btn-approve";
   approve.textContent = "通过并执行";
-  approve.disabled = !currentUser?.can_approve;
-  approve.onclick = () => actTicket("/approve", ticket.ticket_id, row);
+  approve.disabled = !access.canAct;
+  approve.onclick = () => actTicket("/approve", ticket.ticket_id, row, ticket);
   const reject = document.createElement("button");
   reject.className = "btn-reject";
   reject.textContent = "驳回";
-  reject.disabled = !currentUser?.can_approve;
-  reject.onclick = () => actTicket("/reject", ticket.ticket_id, row);
+  reject.disabled = !access.canAct;
+  reject.onclick = () => actTicket("/reject", ticket.ticket_id, row, ticket);
   actions.append(approve, reject);
+  if (currentUser?.can_approve) {
+    const reassign = document.createElement("button");
+    reassign.className = "btn-reassign";
+    reassign.textContent = "改派";
+    reassign.onclick = () => openReassign(row, ticket);
+    actions.append(reassign);
+  }
   row.appendChild(actions);
   return row;
 }
@@ -186,9 +245,69 @@ function groupedInventory(rows) {
   );
 }
 
+function clockTime(value) {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return "";
+  return parsed.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function renderCollaboration(collaboration) {
+  const activeUsers = collaboration?.active_users || [];
+  const changes = collaboration?.inventory_changes || [];
+  const decisions = collaboration?.recent_decisions || [];
+  $("active-user-count").textContent = `${collaboration?.active_user_count || 0} 人在线`;
+
+  const presence = $("active-users");
+  presence.replaceChildren();
+  if (activeUsers.length) {
+    activeUsers.slice(0, 8).forEach((user) => {
+      const chip = document.createElement("span");
+      chip.className = `presence-chip${user.is_current ? " current" : ""}`;
+      chip.textContent = `${user.operator} · ${user.role_display_name}`;
+      chip.title = `最近活跃：${user.last_seen}`;
+      presence.appendChild(chip);
+    });
+  } else {
+    presence.appendChild(empty("最近 15 分钟暂无活跃成员"));
+  }
+
+  const activity = [
+    ...changes.map((item) => ({...item, kind: "change"})),
+    ...decisions.map((item) => ({...item, kind: "decision"})),
+  ].sort((left, right) => String(right.ts).localeCompare(String(left.ts)));
+  const activityList = $("activity-list");
+  activityList.replaceChildren();
+  if (!activity.length) {
+    activityList.appendChild(empty("最近没有库存变更或审批动态"));
+    return;
+  }
+  activity.slice(0, 8).forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "activity-row";
+    const text = document.createElement("span");
+    if (item.kind === "change") {
+      text.textContent = `${item.operator} · ${item.tool} · ${item.order}`;
+    } else {
+      const comment = item.comment ? ` · ${item.comment}` : "";
+      text.textContent = `${item.operator} · ${item.action} · ${item.ticket}${comment}`;
+    }
+    const time = document.createElement("time");
+    time.textContent = clockTime(item.ts);
+    row.append(text, time);
+    activityList.appendChild(row);
+  });
+}
+
 function renderDashboard() {
   if (!dashboardData) return;
-  const { summary, low_stock: lowStock, expiring, tickets, rows, as_of: asOf } = dashboardData;
+  const {
+    summary, low_stock: lowStock, expiring, tickets, rows, as_of: asOf,
+    collaboration
+  } = dashboardData;
   $("stat-total").textContent = formatNumber(summary.total_qty);
   $("stat-sku").textContent = `${formatNumber(summary.sku_count)} / ${formatNumber(summary.category_count)}`;
   $("stat-risk").textContent = formatNumber(summary.expiring_count + summary.low_stock_count);
@@ -197,6 +316,12 @@ function renderDashboard() {
   $("low-count").textContent = lowStock.length;
   $("expiry-count").textContent = expiring.length;
   $("ticket-count").textContent = tickets.length;
+  renderCollaboration(collaboration);
+  const other = [...(dashboardData.expired || []), ...(dashboardData.undated || [])];
+  $("expiry-other-title").textContent = "过期与缺少效期（" + other.length + "）";
+  $("expiry-other").replaceChildren(...other.map(item => riskRow(item, "expiry")));
+  $("open-plan").hidden = !currentUser?.can_approve;
+  if (currentUser?.can_approve) prepareScenario(rows);
 
   const lowList = $("low-list");
   lowList.replaceChildren();
@@ -227,7 +352,27 @@ function renderDashboard() {
 
 function renderInventory(rows) {
   const query = $("stock-filter").value.trim().toLowerCase();
-  const groups = groupedInventory(rows).filter((item) => {
+  const prefsKey = "inventory-pref:" + (currentUser?.user_id || currentUser?.role);
+  const wh = $("pref-warehouse"), unit = $("pref-unit");
+  if (wh.dataset.owner !== prefsKey) {
+    wh.dataset.owner = prefsKey;
+    wh.replaceChildren(new Option("全部授权仓库", ""),
+      ...(currentUser?.warehouses || []).map(w => new Option(w, w)));
+    unit.replaceChildren(new Option("全部单位", ""),
+      ...Array.from(new Set(rows.map(r => r.unit)), u => new Option(u, u)));
+    const [w, u] = (localStorage.getItem(prefsKey) || "/").split("/");
+    wh.value = currentUser?.warehouses?.includes(w) ? w : "";
+    unit.value = rows.some(r => r.unit === u) ? u : "";
+    wh.onchange = unit.onchange = () => renderInventory(dashboardData.rows);
+    $("save-pref").onclick = () => localStorage.setItem(prefsKey, wh.value + "/" + unit.value);
+    $("clear-pref").onclick = () => {
+      localStorage.removeItem(prefsKey);
+      wh.value = unit.value = "";
+      renderInventory(dashboardData.rows);
+    };
+  }
+  const groups = groupedInventory(rows.filter(r =>
+    (!wh.value || r.warehouse === wh.value) && (!unit.value || r.unit === unit.value))).filter((item) => {
     if (!query) return true;
     return `${item.sku} ${item.name} ${item.warehouse} ${item.warehouse_name}`
       .toLowerCase().includes(query);
@@ -276,39 +421,154 @@ async function refreshDashboard(showError = false) {
   }
 }
 
-function approvalCard(ticketId) {
+function approvalCard(ticketId, ticket = null) {
   const existing = [...chat.querySelectorAll("[data-ticket]")]
     .some((node) => node.dataset.ticket === ticketId);
   if (existing) return;
   const card = document.createElement("div");
   card.className = "approval-card";
   card.dataset.ticket = ticketId;
+  const access = approvalAccess(ticket);
   const text = document.createElement("div");
-  text.textContent = currentUser?.can_approve
-    ? `工单 ${ticketId} 正在等待审批，可在对话或右侧工作台处理。`
-    : `工单 ${ticketId} 正在等待主管审批。`;
+  text.textContent = `工单 ${ticketId} 正在等待审批`;
+  const badge = designationBadge(ticket);
   const actions = document.createElement("div");
   actions.className = "actions";
+  const comment = document.createElement("input");
+  comment.className = "ticket-comment";
+  comment.maxLength = 500;
+  comment.placeholder = "审批意见（驳回时建议填写原因）";
+  comment.setAttribute("aria-label", `工单 ${ticketId} 审批意见`);
+  comment.hidden = !access.canAct;
   const approve = document.createElement("button");
   approve.className = "btn-approve";
   approve.textContent = "通过并执行";
-  approve.disabled = !currentUser?.can_approve;
-  approve.onclick = () => actTicket("/approve", ticketId, card);
+  approve.disabled = !access.canAct;
+  approve.onclick = () => actTicket("/approve", ticketId, card, ticket);
   const reject = document.createElement("button");
   reject.className = "btn-reject";
   reject.textContent = "驳回";
-  reject.disabled = !currentUser?.can_approve;
-  reject.onclick = () => actTicket("/reject", ticketId, card);
+  reject.disabled = !access.canAct;
+  reject.onclick = () => actTicket("/reject", ticketId, card, ticket);
   actions.append(approve, reject);
-  card.append(text, actions);
+  if (currentUser?.can_approve) {
+    const reassign = document.createElement("button");
+    reassign.className = "btn-reassign";
+    reassign.textContent = "改派";
+    reassign.onclick = () => openReassign(card, ticket || {ticket_id: ticketId});
+    actions.append(reassign);
+  }
+  card.append(text, badge, comment, actions);
   chat.appendChild(card);
   scrollChat();
 }
 
-async function actTicket(url, ticketId, card) {
-  const buttons = card.querySelectorAll("button");
+async function loadApprovers() {
+  try {
+    const data = await api("/approvers/eligible");
+    eligibleApprovers = data.rows || [];
+    const select = $("approver-select");
+    const selected = select.value;
+    select.replaceChildren(new Option("自动分配 · 任意有权限主管", ""));
+    eligibleApprovers.forEach((approver) => {
+      const warehouses = approver.warehouse_scope_unrestricted
+        ? "全部仓库"
+        : approver.warehouses.join(" / ");
+      select.append(new Option(
+        `${approver.nickname} · ${approver.role_display_name} · ${warehouses}`,
+        approver.user_id
+      ));
+    });
+    select.value = eligibleApprovers.some((item) => item.user_id === selected)
+      ? selected
+      : "";
+  } catch {
+    eligibleApprovers = [];
+  }
+}
+
+function openReassign(card, ticket) {
+  if (!ticket?.ticket_id || card.querySelector(".reassign-panel")) return;
+  const candidates = eligibleApprovers.filter(
+    (item) => item.user_id !== ticket.payload?.operator_id
+  );
+  if (!candidates.length) {
+    addMsg("agent", "当前没有其他合格主管可以改派。", statusTag("error"));
+    return;
+  }
+  const panel = document.createElement("div");
+  panel.className = "reassign-panel";
+  const select = document.createElement("select");
+  select.setAttribute("aria-label", "选择新的审批人");
+  candidates.forEach((item) => {
+    select.append(new Option(
+      `${item.nickname} · ${item.warehouses.join(" / ")}`,
+      item.user_id
+    ));
+  });
+  const reason = document.createElement("input");
+  reason.maxLength = 500;
+  reason.placeholder = "请输入改派原因";
+  reason.setAttribute("aria-label", "改派原因");
+  const confirm = document.createElement("button");
+  confirm.type = "button";
+  confirm.textContent = "确认改派";
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "cancel";
+  cancel.textContent = "取消";
+  cancel.onclick = () => panel.remove();
+  confirm.onclick = async () => {
+    const reassignReason = reason.value.trim();
+    if (!reassignReason) {
+      reason.focus();
+      return;
+    }
+    confirm.disabled = true;
+    try {
+      const data = await api(
+        `/tickets/${encodeURIComponent(ticket.ticket_id)}/assign`,
+        {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            approver_id: select.value,
+            expected_version: ticket.version || null,
+            reason: reassignReason,
+          }),
+        }
+      );
+      panel.remove();
+      addMsg("agent", data.reply || "工单已改派", statusTag("ok"));
+      if (card.classList.contains("approval-card")) {
+        card.remove();
+        approvalCard(ticket.ticket_id, data.ticket);
+      } else {
+        await refreshDashboard();
+      }
+    } catch (error) {
+      addMsg("agent", `改派失败：${error.message}`, statusTag("error"));
+      confirm.disabled = false;
+    }
+  };
+  panel.append(select, reason, confirm, cancel);
+  card.appendChild(panel);
+}
+
+async function actTicket(url, ticketId, card, ticket = null) {
+  const buttons = [...card.querySelectorAll("button")];
+  const originalDisabled = buttons.map((button) => button.disabled);
+  const commentInput = card.querySelector(".ticket-comment");
+  const comment = commentInput ? commentInput.value.trim() : "";
+  if (url === "/reject" && !comment) {
+    if (commentInput) commentInput.focus();
+    addMsg("agent", "驳回工单时请先填写审批意见。", statusTag("error"));
+    return;
+  }
   buttons.forEach((button) => { button.disabled = true; });
   const body = {ticket_id: ticketId};
+  if (comment) body.comment = comment;
+  if (ticket?.version) body.expected_version = ticket.version;
   try {
     const data = await api(url, {
       method: "POST",
@@ -318,18 +578,70 @@ async function actTicket(url, ticketId, card) {
     card.remove();
     addMsg("agent", data.reply || "工单已处理",
       statusTag(data.status, data.path, data.agents));
-    if (data.status === "need_approval" && data.ticket_id) approvalCard(data.ticket_id);
+    if (data.status === "need_approval" && data.ticket_id) {
+      approvalCard(data.ticket_id, data);
+    }
   } catch (error) {
     addMsg("agent", `工单处理失败：${error.message}`, statusTag("error"));
-    buttons.forEach((button) => { button.disabled = false; });
+    buttons.forEach((button, index) => {
+      button.disabled = originalDisabled[index];
+    });
   } finally {
     await refreshDashboard();
   }
 }
 
+function receiptButton(parent, id) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "查原单";
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      const result = await api("/receipts/" + encodeURIComponent(id));
+      addMsg("agent", result.reply, statusTag(result.status));
+    } catch (error) {
+      addMsg("agent", error.message, statusTag("error"));
+    } finally { btn.disabled = false; }
+  };
+  parent.append(document.createTextNode(" 请求号 " + id + " "), btn);
+}
+
+const recentRequests = new Map();
+
 async function send() {
   const text = input.value.trim();
   if (!text || sendBtn.disabled) return;
+  const sid = $("session").value.trim() || "default";
+  const identity = currentUser?.user_id || currentUser?.role;
+  const approver = $("approver-select").value;
+  const encoded = new TextEncoder().encode(JSON.stringify([identity, sid, text, approver]));
+  const key = crypto.subtle ? "cargo:" + Array.from(new Uint8Array(
+    await crypto.subtle.digest("SHA-256", encoded))).join("-") : null;
+  if (sendBtn.disabled || input.value.trim() !== text || $("approver-select").value !== approver ||
+      ($("session").value.trim() || "default") !== sid) return;
+  const previous = key ? sessionStorage.getItem(key) : recentRequests.get(encoded.toString());
+  if (previous) {
+    const msg = addMsg("agent", "相同内容已提交过。请先核对原单，再决定是否另建。", statusTag("review"));
+    receiptButton(msg.querySelector(".meta"), previous);
+    const another = document.createElement("button");
+    another.textContent = "另建一单";
+    another.onclick = () => {
+      if (input.value.trim() !== text || ($("session").value.trim() || "default") !== sid) return;
+      if (confirm("确认这是独立的新业务，并允许再次变更库存？")) {
+        if (key) sessionStorage.removeItem(key);
+        else recentRequests.delete(encoded.toString());
+        another.disabled = true;
+        send();
+      }
+    };
+    msg.querySelector(".meta").append(another);
+    return;
+  }
+  const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    b => b.toString(16).padStart(2, "0")).join("");
+  if (key) sessionStorage.setItem(key, requestId);
+  else recentRequests.set(encoded.toString(), requestId);
   input.value = "";
   addMsg("user", text);
   sendBtn.disabled = true;
@@ -342,20 +654,80 @@ async function send() {
   const bubble = pending.querySelector(".bubble");
   const meta = pending.querySelector(".meta");
   try {
+    const requestBody = {
+      text, request_id: requestId, session_id: sid
+    };
+    const approverId = $("approver-select").value;
+    if (approverId) requestBody.approver_id = approverId;
     const data = await api("/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        text,
-        session_id: $("session").value.trim() || "default"
-      })
+      body: JSON.stringify(requestBody)
     });
     bubble.textContent = data.reply || "操作已完成";
     meta.innerHTML = statusTag(data.status, data.path, data.agents);
-    if (data.status === "need_approval" && data.ticket_id) approvalCard(data.ticket_id);
+    if (currentUser?.can_approve && data.slots?.sku && data.plan?.includes("核对批次效期")) {
+      const next = document.createElement("button");
+      next.textContent = "测算多仓调拨";
+      next.onclick = () => document.dispatchEvent(new CustomEvent("plan:preview",{detail:data.slots.sku}));
+      meta.append(next);
+    }
+    if (data.status === "duplicate") {
+      const match = data.results[0];
+      if (match.comparison) {
+        const pair = document.createElement("div");
+        pair.className = "repeat-compare";
+        for (const title of ["原单", "本次拟提交"]) {
+          const line = document.createElement("div");
+          const label = document.createElement("strong");
+          label.textContent = title;
+          line.append(label, document.createElement("br"), document.createTextNode(match.comparison));
+          pair.append(line);
+        }
+        bubble.append(pair);
+      }
+      receiptButton(meta, match.original);
+      if (match.repeat_of) {
+        const reason = document.createElement("input");
+        reason.placeholder = "另建原因，例如不同客户订单";
+        reason.maxLength = 300;
+        const confirmNew = document.createElement("button");
+        confirmNew.textContent = "确认另建";
+        confirmNew.onclick = async () => {
+          if (!reason.value.trim()) { reason.focus(); return; }
+          confirmNew.disabled = true;
+          try {
+            const next = await api("/chat", {
+              method: "POST", headers: {"Content-Type":"application/json"},
+              body: JSON.stringify({...requestBody, repeat_of: match.repeat_of,
+                                    repeat_reason: reason.value.trim()})
+            });
+            const msg = addMsg("agent", next.reply, statusTag(next.status));
+            if (next.ticket_id) approvalCard(next.ticket_id, next);
+            if (next.status !== "duplicate") receiptButton(msg.querySelector(".meta"), requestId);
+            await refreshDashboard();
+          } catch (err) {
+            addMsg("agent", err.message, statusTag("review"));
+            receiptButton(meta, requestId);
+          }
+        };
+        meta.append(reason, confirmNew);
+      }
+    }
+    if (data.ticket_id || data.results?.some(r => r.order_no) ||
+        ["review", "processing"].includes(data.status)) {
+      receiptButton(meta, requestId);
+    } else {
+      if (key) sessionStorage.removeItem(key);
+      else recentRequests.delete(encoded.toString());
+    }
+    if (data.status === "need_approval" && data.ticket_id) {
+      approvalCard(data.ticket_id, data);
+    }
   } catch (error) {
     bubble.textContent = `请求失败：${error.message}`;
-    meta.innerHTML = statusTag("error");
+    meta.innerHTML = statusTag("review");
+    receiptButton(meta, requestId);
   } finally {
     sendBtn.disabled = false;
     chat.setAttribute("aria-busy", "false");
@@ -404,6 +776,7 @@ async function loadAuth() {
       fallback.hidden = false;
     }
     badge.classList.toggle("supervisor", Boolean(currentUser.can_approve));
+    window.dispatchEvent(new CustomEvent("auth:ready", {detail: currentUser}));
     return true;
   } catch (error) {
     if (!String(error.message).includes("登录已失效")) {
@@ -434,7 +807,9 @@ async function loadHistory() {
         addMsg("agent", item.agent);
       });
     }
-    if (data.pending_ticket) approvalCard(data.pending_ticket);
+    if (data.pending_ticket) {
+      approvalCard(data.pending_ticket, data.pending_ticket_detail);
+    }
     scrollChat();
   } catch (error) {
     if (requestId !== historyRequest) return;
@@ -454,6 +829,7 @@ $("new-session").onclick = () => {
   loadHistory();
 };
 $("refresh").onclick = () => refreshDashboard(true);
+window.addEventListener("approvals:changed", () => refreshDashboard(false));
 $("logout").onclick = async () => {
   $("logout").disabled = true;
   try {
@@ -480,9 +856,74 @@ async function initialize() {
   loadHealth();
   const authenticated = await loadAuth();
   if (!authenticated) return;
+  await loadApprovers();
   await loadHistory();
   await refreshDashboard(true);
   setInterval(() => refreshDashboard(false), 30000);
 }
 
 initialize();
+
+function prepareScenario(rows) {
+  $("scenario-panel").hidden = false;
+  const src = $("scenario-src"), dst = $("scenario-dst"), form = $("scenario-form");
+  const old = src.value, target = dst.value;
+  $("report-day").max = dashboardData.as_of;
+  if (!$("report-day").value) $("report-day").value = dashboardData.as_of;
+  const choices = new Map(rows.map(row => [row.sku + "/" + row.warehouse, row]));
+  src.replaceChildren(...Array.from(choices, ([key, r]) =>
+    new Option(r.name + " · " + r.warehouse_name + "（" + r.unit + "）", key)));
+  if (choices.has(old)) src.value = old;
+  dst.replaceChildren(new Option("不测算调拨", ""),
+    ...currentUser.warehouses.map(w => new Option(w, w)));
+  dst.value = target;
+  const fields = {sales:"近30天销售量", average:"30天日均库存", lead:"交付天数",
+    transit:"在途量", safety:"安全库存", gap:"调入仓缺口", capacity:"到期前调入仓可消耗量"};
+  const output = $("scenario-output"), draft = $("scenario-draft");
+  if (!$("scenario-fields").children.length) {
+    for (const [name, title] of Object.entries(fields)) {
+      const label = document.createElement("label"), field = document.createElement("input");
+      field.type = "number"; field.min = "0"; field.name = name;
+      field.step = name === "average" ? "any" : "1";
+      field.className = "stock-search";
+      label.append(title, field);
+      $("scenario-fields").append(label);
+    }
+  }
+  form.oninput = () => { draft.hidden = true; output.textContent = ""; };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const row = choices.get(src.value);
+    if (!row) return;
+    const body = {warehouse:row.warehouse, sku:row.sku, target:dst.value || null};
+    for (const [k,v] of new FormData(form)) if (v !== "") body[k] = k === "day" ? v : Number(v);
+    draft.hidden = true;
+    try {
+      const r = await api("/planning/scenario", {method:"POST",
+        headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+      const show = v => v ?? "数据不足";
+      output.textContent = [
+        "测算时间 " + new Date().toLocaleTimeString(),
+        "可用 " + r.available + "，排除 " + r.excluded + "（" + row.unit + "）",
+        "建议补货 " + show(r.replenish), "30天周转次数 " + show(r.turnover),
+        "滞销候选 " + (r.slow == null ? "数据不足" : r.slow ? "是" : "否"),
+        "按近30天日均销售量估算到期剩余 " + show(r.loss),
+        ...r.batches.map(b => b.batch + " 预计剩余 " + b.remaining),
+        "可调拨 " + show(r.transfer)
+      ].join("\n");
+      if (r.report) {
+        const x = r.report;
+        output.textContent += "\n" + (x.unavailable ||
+          x.day + " 日报（截至查询时）\n期初 " + x.opening + "，入库 " + x.inbound +
+          "，出库 " + x.outbound + "，调入 " + x.received + "，调出 " + x.sent +
+          "，盘点差额 " + x.adjustment + "，期末 " + x.closing);
+      }
+      draft.hidden = !r.transfer || r.excluded > 0;
+      draft.onclick = () => {
+        input.value = "预览从" + body.warehouse.slice(-1) + "仓调拨" + r.transfer +
+          row.unit + row.sku + "到" + body.target.slice(-1) + "仓";
+        input.focus();
+      };
+    } catch (error) { output.textContent = error.message; }
+  };
+}

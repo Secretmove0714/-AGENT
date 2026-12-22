@@ -34,6 +34,7 @@ class Session:
     last_intent: str | None = None
     last_slots: dict = field(default_factory=dict)
     pending: dict | None = None
+    draft: dict | None = None
     pending_ticket: str | None = None
     fingerprints: dict[str, float] = field(default_factory=dict)
     history: list[dict] = field(default_factory=list)
@@ -50,8 +51,16 @@ class SessionMemory:
         self._sessions: OrderedDict[str, Session] = OrderedDict()
         self._lock = threading.Lock()
         self._max = max_sessions
+        self.loader = None
 
-    def get(self, session_id: str) -> Session:
+    def get(self, session_id: str, *, refresh=False) -> Session:
+        if self.loader:
+            with self._lock:
+                missing = session_id not in self._sessions
+            if refresh or missing:
+                data = self.loader(session_id)
+                if data:
+                    self.restore([data])
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None:
@@ -68,15 +77,15 @@ class SessionMemory:
             self._sessions.pop(session_id, None)
 
     # ------------------------------------------------------------------ 快照恢复
-    def dump(self) -> list[dict]:
+    def dump(self, session=None) -> list[dict]:
         """导出全部会话（供快照持久化）。"""
         with self._lock:
             return [
                 {"session_id": s.session_id, "turns": s.turns,
                  "last_intent": s.last_intent, "last_slots": s.last_slots,
-                 "pending": s.pending, "pending_ticket": s.pending_ticket,
+                 "draft": s.draft, "pending": s.pending, "pending_ticket": s.pending_ticket,
                  "fingerprints": dict(s.fingerprints), "history": list(s.history)}
-                for s in self._sessions.values()
+                for s in ([session] if session is not None else self._sessions.values())
             ]
 
     def restore(self, items: list[dict]) -> int:
@@ -91,6 +100,7 @@ class SessionMemory:
                         last_intent=item.get("last_intent"),
                         last_slots=item.get("last_slots") or {},
                         pending=item.get("pending"),
+                        draft=item.get("draft"),
                         pending_ticket=item.get("pending_ticket"),
                         fingerprints={k: float(v) for k, v in (item.get("fingerprints") or {}).items()},
                         history=list(item.get("history") or []),

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import uuid
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -143,10 +145,84 @@ class CargoAgentLC:
                role: str = config.DEFAULT_ROLE,
                operator_id: str | None = None,
                warehouses: tuple[str, ...] | None = None,
-               quota_subject: str | None = None) -> dict:
+               quota_subject: str | None = None,
+               requested_approver: dict | None = None) -> dict:
         budget = RequestBudget.from_config(subject=quota_subject)
-        session = self.memory.get(session_id)
-        parsed = self._continue_pending(session, nlu.parse(text, self.store))
+        session = self.memory.get(session_id, refresh=True)
+        if text.strip() in {"取消", "取消草稿", "取消操作", "放弃"}:
+            session.pending = session.draft = None
+            return self._finish(session, text, nlu.parse("", self.store), "cancelled",
+                                "已清除待补充的草稿。已提交的工单和库存单据不受影响。")
+        draft = session.draft
+        parsed = nlu.parse(text, self.store)
+        preview = any(word in text for word in ("方案", "草稿", "预览", "确认后", "先别执行", "先不执行"))
+        confirm = text.strip().startswith("确认执行")
+        edit = re.fullmatch(r"改成\s*(\d+)\s*(箱|件|托|个|瓶|包|袋)?", text.strip())
+        if preview and "临期" in text:
+            session.draft = session.pending = None
+            days_match = re.search(r"(\d+)\s*天", text)
+            horizon = int(days_match[1]) if days_match else 30
+            sku = parsed.slots.get("sku")
+            if not sku or not self.store.sku_info(sku):
+                return self._finish(session, text, parsed, "clarify", "请提供单个商品名或 SKU 以核对临期批次。")
+            scope = set(WAREHOUSES if warehouses is None else warehouses)
+            candidates = [
+                line for line in self.store.lines(sku)
+                if line.warehouse in scope and line.qty > 0 and line.exp_date
+                and 0 <= line.days_to_expire() <= horizon
+            ]
+            candidates.sort(key=lambda line: (line.exp_date, line.batch))
+            details = [f"{line.warehouse} 批次 {line.batch}，余 {line.qty}，剩 {line.days_to_expire()} 天"
+                       for line in candidates[:10]]
+            reply = f"未来 {horizon} 天有 {len(candidates)} 个临期批次，未修改库存。"
+            if candidates:
+                reply += "\n" + "\n".join(details)
+                reply += "\n优先核对最早到期批次。请确认接收仓的缺口和到期前可消耗量，再生成调拨草稿。"
+            return self._finish(session, text, parsed, "ok", reply,
+                                plan=["筛选授权仓库", "核对批次效期", "等待接收仓需求"])
+        if confirm or edit:
+            if not draft or (confirm and text.strip() != "确认执行 " + draft["code"]):
+                return self._finish(session, text, parsed, "clarify",
+                                    "草稿不存在或版本已过期，请查看最新方案。")
+            parsed = nlu.parse(draft["raw"], self.store)
+            parsed.slots.update(draft["slots"])
+            if edit:
+                info = self.store.sku_info(parsed.slots["sku"])
+                if not info or (edit[2] and edit[2] != info.unit) or int(edit[1]) <= 0:
+                    return self._finish(session, text, parsed, "clarify", "请核对商品单位和正整数数量。")
+                parsed.slots["qty"] = int(edit[1])
+                preview = True
+        if preview or confirm:
+            session.pending = None
+            if preview:
+                session.draft = None
+            if parsed.intent is not Intent.TRANSFER or parsed.missing:
+                return self._finish(session, text, parsed, "clarify",
+                                    "未执行。调拨预览请提供商品、数量和两仓，例如“预览从A仓调60箱牛奶到B仓”。")
+            slots = parsed.slots
+            decision = self.gate.precheck(parsed, role, warehouses)
+            if decision.decision.value.lower() not in {"allow", "need_approval"}:
+                session.draft = None
+                return self._finish(session, text, parsed, "rejected", "未执行。" + "、".join(decision.reasons))
+            info = self.store.sku_info(slots["sku"])
+            if not info or any(unit != info.unit for _, unit in nlu.QTY_RE.findall(text)):
+                return self._finish(session, text, parsed, "clarify", "请使用商品台账单位重新提供方案。")
+            balances = [self.store.total(info.sku, slots[k]) for k in ("from_wh", "to_wh")]
+            if preview or balances != draft["balances"] or role != draft["role"]:
+                code = uuid.uuid4().hex[:8]
+                session.draft = {"raw": parsed.raw, "slots": dict(slots), "code": code,
+                                 "balances": balances, "role": role}
+                route = "需主管审批" if decision.decision.value.lower() == "need_approval" else "确认后提交"
+                reply = ("库存或权限变化，请重新确认。\n" if confirm else "") + (
+                    f"调拨草稿，尚未入账。{info.name} {slots['qty']}{info.unit}，"
+                    f"{slots['from_wh']}（现有 {balances[0]}）→ {slots['to_wh']}（现有 {balances[1]}）。"
+                    f"{route}。回复“确认执行 {code}”、 “改成 40{info.unit}”或“取消”。")
+                return self._finish(session, text, parsed, "draft", reply,
+                                    plan=["查询库存", "预览调拨", "确认", "风控复核", "执行或送审"])
+            if not self.store.consume_draft(session, draft["code"]):
+                return self._finish(session, text, parsed, "conflict", "草稿已更新或已确认，请刷新会话并核对原单。")
+        else:
+            parsed = self._continue_pending(session, parsed)
         self.audit.write(
             "nlu",
             session=session_id,
@@ -172,10 +248,12 @@ class CargoAgentLC:
             return self._run_agent(
                 parsed, session, text, operator, role, operator_id,
                 warehouses=warehouses, budget=budget,
+                requested_approver=requested_approver,
             )
         return self._run_rule(
             parsed, session, text, operator, role, operator_id,
             warehouses=warehouses, budget=budget,
+            requested_approver=requested_approver,
         )
 
     # ================================================================== 快路径：规则路由直调工具
@@ -183,10 +261,12 @@ class CargoAgentLC:
                   operator: str, role: str,
                   operator_id: str | None = None,
                   warehouses: tuple[str, ...] | None = None,
-                  budget: RequestBudget | None = None) -> dict:
+                  budget: RequestBudget | None = None,
+                  requested_approver: dict | None = None) -> dict:
         budget = budget or RequestBudget.from_config()
         ctx = self._ctx(
-            session, operator, role, operator_id, warehouses, budget=budget
+            session, operator, role, operator_id, warehouses, budget=budget,
+            requested_approver=requested_approver,
         )
         try:
             outcome = self.multi_agent.run_parsed(
@@ -208,10 +288,12 @@ class CargoAgentLC:
                    operator: str, role: str,
                    operator_id: str | None = None,
                    warehouses: tuple[str, ...] | None = None,
-                   budget: RequestBudget | None = None) -> dict:
+                   budget: RequestBudget | None = None,
+                   requested_approver: dict | None = None) -> dict:
         budget = budget or RequestBudget.from_config()
         ctx = self._ctx(
-            session, operator, role, operator_id, warehouses, budget=budget
+            session, operator, role, operator_id, warehouses, budget=budget,
+            requested_approver=requested_approver,
         )
 
         def invoke_graph():
@@ -278,7 +360,9 @@ class CargoAgentLC:
     def approve(self, ticket_id: str, approver: str = "manager",
                 role: str = "supervisor",
                 approver_id: str | None = None,
-                warehouses: tuple[str, ...] | None = None) -> dict:
+                warehouses: tuple[str, ...] | None = None,
+                comment: str | None = None,
+                expected_version: int | None = None) -> dict:
         ticket = self.store.get_ticket(ticket_id)
         if not ticket:
             return {"status": "error", "reply": f"工单 {ticket_id} 不存在", "ticket_id": ticket_id}
@@ -286,6 +370,14 @@ class CargoAgentLC:
             return {"status": "error",
                     "reply": f"工单 {ticket_id} 当前状态为 {ticket['status']}，不可重复处理",
                     "ticket_id": ticket_id}
+        current_version = int(ticket.get("version", 1))
+        if expected_version is not None and current_version != int(expected_version):
+            return {
+                "status": "conflict",
+                "reply": "工单已被其他用户更新，请刷新后重试",
+                "ticket_id": ticket_id,
+                "current_version": current_version,
+            }
         if not RiskGate.can_approve(role):
             return {"status": "error", "reply": f"角色 {role} 无审批权限", "ticket_id": ticket_id}
         info = ticket["payload"]
@@ -298,6 +390,23 @@ class CargoAgentLC:
                 "reply": "无权审批该仓库的工单：" + "、".join(denied),
                 "ticket_id": ticket_id,
             }
+        if ticket.get("assignment_mode") == "designated":
+            assigned_id = ticket.get("assigned_approver_id")
+            if not approver_id or approver_id != assigned_id:
+                assigned_name = ticket.get("assigned_approver_name") or "指定主管"
+                self.audit.write(
+                    "approval_denied_wrong_assignee",
+                    ticket=ticket_id,
+                    operator=approver,
+                    operator_id=approver_id,
+                    assigned_approver_id=assigned_id,
+                    action="approve",
+                )
+                return {
+                    "status": "forbidden",
+                    "reply": f"该工单已指定审批人：{assigned_name}",
+                    "ticket_id": ticket_id,
+                }
         requester_id = info.get("operator_id")
         requester_name = info.get("operator")
         if (
@@ -310,40 +419,65 @@ class CargoAgentLC:
                 "ticket_id": ticket_id,
             }
         if not self.store.transition_ticket(ticket_id, from_status="pending",
-                                            to_status="processing", approver=approver):
+                                            to_status="processing", approver=approver,
+                                            approver_id=approver_id,
+                                            expected_version=current_version):
+            latest = self.store.get_ticket(ticket_id)
+            if latest and latest.get("status") == "pending":
+                return {
+                    "status": "conflict",
+                    "reply": "工单已被其他用户更新，请刷新后重试",
+                    "ticket_id": ticket_id,
+                    "current_version": int(latest.get("version", 1)),
+                }
             return {"status": "error",
                     "reply": f"工单 {ticket_id} 已被其他审批人处理",
                     "ticket_id": ticket_id}
 
-        intent = Intent(info["intent"])
-        slots = dict(info["slots"])
-        session = self.memory.get(info["session_id"])
+        try:
+            intent = Intent(info["intent"])
+            slots = dict(info["slots"])
+            session = self.memory.get(info["session_id"], refresh=True)
 
-        budget = RequestBudget.from_config()
-        ctx = self._ctx(
-            session, approver, "admin", approver_id,
-            warehouses=warehouses, budget=budget,
-        )
-        outcome = self.multi_agent.execute_approved_ticket(
-            ticket_id, intent, slots, session,
-            operator=info.get("operator", approver),
-            approver=approver,
-            role="admin",
-            ctx=ctx,
-            invoke=self._invoke,
-            requested_by_agent=info.get("requested_by_agent", ""),
-        )
-        result = self._report(ParsedIntent(intent=intent, slots=slots), session,
-                              info.get("raw", ""), outcome.payload, ctx,
-                              path=outcome.path, trace=outcome.trace,
-                              agents=outcome.agents)
-        self.store.transition_ticket(
+            budget = RequestBudget.from_config()
+            ctx = self._ctx(
+                session, approver, "admin", approver_id,
+                warehouses=warehouses, budget=budget,
+            )
+            ctx.ticket_key = f"ticket/{ticket_id}"
+            ctx.ticket_version = current_version + 1
+            ctx.expectation = info.get("expectation")
+            outcome = self.multi_agent.execute_approved_ticket(
+                ticket_id, intent, slots, session,
+                operator=info.get("operator", approver),
+                approver=approver,
+                role="admin",
+                ctx=ctx,
+                invoke=self._invoke,
+                requested_by_agent=info.get("requested_by_agent", ""),
+            )
+            if session.pending_ticket == ticket_id:
+                session.pending_ticket = None
+            result = self._report(ParsedIntent(intent=intent, slots=slots), session,
+                                  info.get("raw", ""), outcome.payload, ctx,
+                                  path=outcome.path, trace=outcome.trace,
+                                  agents=outcome.agents)
+        except Exception:
+            result = {"status": "review", "reply": f"工单 {ticket_id} 执行中断，请核对原单"}
+        changed = self.store.transition_ticket(
             ticket_id, from_status="processing",
             to_status=("approved" if result["status"] in {"ok", "replayed"}
                        else "rejected" if result["status"] == "rejected"
+                       else "review" if result["status"] in {"review", "processing"}
                        else "failed"),
             approver=approver,
+            approver_id=approver_id,
+            comment=comment,
+            expected_version=current_version + 1,
         )
+        if not changed:
+            return {"status": "conflict", "ticket_id": ticket_id,
+                    "reply": "工单状态已变化，请核对最新单据"}
         self.audit.write(
             "approval_done",
             critical=True,
@@ -352,16 +486,20 @@ class CargoAgentLC:
             operator_id=approver_id,
             role=role,
             status=result["status"],
+            comment=(comment or "").strip()[:500] or None,
         )
         result["ticket_id"] = ticket_id
-        result["reply"] = f"[审批通过 · {approver}] " + result["reply"]
-        session.pending_ticket = None
+        result["decision_comment"] = (comment or "").strip()[:500] or None
+        if result["status"] in {"ok", "replayed"}:
+            result["reply"] = f"[审批通过 · {approver}] " + result["reply"]
         return result
 
     def reject_ticket(self, ticket_id: str, approver: str = "manager",
                      role: str = "supervisor",
                      approver_id: str | None = None,
-                     warehouses: tuple[str, ...] | None = None) -> dict:
+                     warehouses: tuple[str, ...] | None = None,
+                     comment: str | None = None,
+                     expected_version: int | None = None) -> dict:
         ticket = self.store.get_ticket(ticket_id)
         if not ticket:
             return {"status": "error", "ticket_id": ticket_id,
@@ -369,6 +507,14 @@ class CargoAgentLC:
         if ticket.get("status") != "pending":
             return {"status": "error", "ticket_id": ticket_id,
                     "reply": f"工单 {ticket_id} 当前状态为 {ticket['status']}，不可重复处理"}
+        current_version = int(ticket.get("version", 1))
+        if expected_version is not None and current_version != int(expected_version):
+            return {
+                "status": "conflict",
+                "ticket_id": ticket_id,
+                "reply": "工单已被其他用户更新，请刷新后重试",
+                "current_version": current_version,
+            }
         if not RiskGate.can_approve(role):
             return {"status": "error", "ticket_id": ticket_id,
                     "reply": f"角色 {role} 无审批权限"}
@@ -382,6 +528,23 @@ class CargoAgentLC:
                 "ticket_id": ticket_id,
                 "reply": "无权审批该仓库的工单：" + "、".join(denied),
             }
+        if ticket.get("assignment_mode") == "designated":
+            assigned_id = ticket.get("assigned_approver_id")
+            if not approver_id or approver_id != assigned_id:
+                assigned_name = ticket.get("assigned_approver_name") or "指定主管"
+                self.audit.write(
+                    "approval_denied_wrong_assignee",
+                    ticket=ticket_id,
+                    operator=approver,
+                    operator_id=approver_id,
+                    assigned_approver_id=assigned_id,
+                    action="reject",
+                )
+                return {
+                    "status": "forbidden",
+                    "ticket_id": ticket_id,
+                    "reply": f"该工单已指定审批人：{assigned_name}",
+                }
         requester_id = info.get("operator_id")
         requester_name = info.get("operator")
         if (
@@ -393,7 +556,22 @@ class CargoAgentLC:
                 "ticket_id": ticket_id,
                 "reply": "申请人不能审批自己的工单",
             }
-        if not self.store.close_ticket(ticket_id, "rejected", approver):
+        if not self.store.close_ticket(
+            ticket_id,
+            "rejected",
+            approver,
+            approver_id=approver_id,
+            comment=comment,
+            expected_version=expected_version,
+        ):
+            latest = self.store.get_ticket(ticket_id)
+            if latest and latest.get("status") == "pending":
+                return {
+                    "status": "conflict",
+                    "ticket_id": ticket_id,
+                    "reply": "工单已被其他用户更新，请刷新后重试",
+                    "current_version": int(latest.get("version", 1)),
+                }
             return {"status": "error", "ticket_id": ticket_id,
                     "reply": f"工单 {ticket_id} 已被其他审批人处理"}
         self.audit.write(
@@ -403,21 +581,26 @@ class CargoAgentLC:
             approver=approver,
             operator_id=approver_id,
             role=role,
+            comment=(comment or "").strip()[:500] or None,
         )
+        normalized_comment = (comment or "").strip()[:500] or None
         return {"status": "rejected", "ticket_id": ticket_id,
+                "decision_comment": normalized_comment,
                 "reply": f"工单 {ticket_id} 已驳回"}
 
     # ================================================================== 工具调用
     def _ctx(self, session: Session, operator: str, role: str,
              operator_id: str | None = None,
              warehouses: tuple[str, ...] | None = None,
-             budget: RequestBudget | None = None) -> ToolContext:
+             budget: RequestBudget | None = None,
+             requested_approver: dict | None = None) -> ToolContext:
         return ToolContext(store=self.store, gate=self.gate, memory=self.memory,
                            audit=self.audit, operator=operator,
                            operator_id=operator_id,
                            session_id=session.session_id, role=role,
                            knowledge=self.knowledge,
-                           warehouses=warehouses, budget=budget)
+                           warehouses=warehouses, budget=budget,
+                           requested_approver=requested_approver)
 
     def _invoke(self, ctx: ToolContext, intent: Intent, slots: dict) -> dict:
         started = time.perf_counter()
@@ -478,6 +661,8 @@ class CargoAgentLC:
         elif status == "replayed":
             reply, status = ("该指令刚刚执行过，本次未重复扣减库存。\n\n"
                              + self._format_ok(payload)), "replayed"
+        elif status in {"duplicate", "review"}:
+            reply = payload["message"]
         elif status == "processing":
             retry_after = payload.get("retry_after_seconds")
             suffix = f"，约 {retry_after} 秒后可重试" if retry_after else ""
@@ -502,10 +687,18 @@ class CargoAgentLC:
         else:
             reply, status = (f"操作未完成：{payload.get('message', '未知错误')}\n"
                              "（未产生任何库存变动）"), "error"
-        return self._finish(session, text, parsed, status, reply, risk=payload.get("risk"),
-                            results=[payload], verify=payload.get("verify"),
-                            path=path, ticket_id=payload.get("ticket_id"),
-                            trace=trace, agents=agents, budget=ctx.budget)
+        result = self._finish(
+            session, text, parsed, status, reply,
+            risk=payload.get("risk"),
+            results=[payload], verify=payload.get("verify"),
+            path=path, ticket_id=payload.get("ticket_id"),
+            trace=trace, agents=agents, budget=ctx.budget,
+        )
+        if payload.get("assignment_mode") is not None:
+            result["assignment_mode"] = payload.get("assignment_mode")
+            result["assigned_approver_id"] = payload.get("assigned_approver_id")
+            result["assigned_approver_name"] = payload.get("assigned_approver_name")
+        return result
 
     def _format_ok(self, payload: dict) -> str:
         intent = payload["intent"]
@@ -539,6 +732,8 @@ class CargoAgentLC:
         lines = ["知识库检索结果", ""]
         for index, hit in enumerate(results[:3], 1):
             lines.append(f"{index}. {hit['title']} · {hit['section']}")
+            lines.append(f"版本 {hit.get('version', '未标注')}，生效日 {hit.get('effective_from') or '未标注'}，"
+                         f"有效期至 {hit.get('expires_at') or '未标注'}")
             lines.append(hit["text"].strip())
             if index < min(3, len(results)):
                 lines.append("")
@@ -683,6 +878,8 @@ class CargoAgentLC:
         ]
         lines += [f"    · {r}" for r in payload.get("reasons", [])]
         lines.append(f"\n工单号：{payload.get('ticket_id')}")
+        if payload.get("assigned_approver_name"):
+            lines.append(f"指定审批人：{payload['assigned_approver_name']}")
         lines.append("审批通过后我会自动继续执行，无需重新发起。")
         return "\n".join(lines)
 
@@ -727,7 +924,11 @@ class CargoAgentLC:
                 agents=None, budget: RequestBudget | None = None) -> dict:
         session.touch(text, reply, parsed.intent.value)
         session.last_slots = dict(parsed.slots)
-        self.store.autosave()  # 历史在 touch 之后才产生，这里补一次落盘
+        if self.store.autosave(session) is False:
+            reply += "\n会话已在其他设备更新，请刷新历史。请按单号核对已提交的业务。"
+            if status in {"draft", "clarify"}:
+                status = "conflict"
+                reply = "会话已在其他设备更新，请刷新历史后重新编辑。"
         return {
             "status": status,
             "reply": reply,

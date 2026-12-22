@@ -10,11 +10,12 @@ const registerEmployeeLink = document.getElementById("register-employee-link");
 const registerApproverLink = document.getElementById("register-approver-link");
 const loginError = document.getElementById("login-error");
 const registerError = document.getElementById("register-error");
-const registerRole = document.getElementById("register-role");
+const roleInputs = Array.from(document.querySelectorAll('input[name="role"]'));
 const approverCodeWrap = document.getElementById("approver-code-wrap");
 const approverCode = document.getElementById("approver-code");
 const avatarInput = document.getElementById("avatar");
 const avatarPreview = document.getElementById("avatar-preview");
+const avatarFilename = document.getElementById("avatar-filename");
 const MAX_AVATAR_BYTES = 2 * 1024 * 1024;
 
 function showError(element, message) {
@@ -96,18 +97,33 @@ document.getElementById("login-nickname").addEventListener("input", () => clearE
 document.getElementById("login-password").addEventListener("input", () => clearError(loginError));
 registerForm.addEventListener("input", () => clearError(registerError));
 
+function selectedRole() {
+  const selected = roleInputs.find((input) => input.checked);
+  return selected ? selected.value : "warehouse_keeper";
+}
+
 function updateRoleFields() {
-  const isApprover = registerRole.value === "supervisor";
+  const isApprover = selectedRole() === "supervisor";
+  roleInputs.forEach((input) => {
+    input.closest(".role-option").classList.toggle("selected", input.checked);
+  });
   approverCodeWrap.hidden = !isApprover;
+  approverCode.required = isApprover;
   if (!isApprover) approverCode.value = "";
   clearError(registerError);
 }
 
-registerRole.addEventListener("change", updateRoleFields);
+function selectRole(role) {
+  roleInputs.forEach((input) => {
+    input.checked = input.value === role;
+  });
+  updateRoleFields();
+}
+
+roleInputs.forEach((input) => input.addEventListener("change", updateRoleFields));
 
 function openRegistration(role) {
-  registerRole.value = role;
-  updateRoleFields();
+  selectRole(role);
   activateTab(true);
   requestAnimationFrame(() => {
     const target = role === "supervisor"
@@ -123,6 +139,7 @@ registerApproverLink.addEventListener("click", () => openRegistration("superviso
 avatarInput.addEventListener("change", () => {
   clearError(registerError);
   avatarPreview.replaceChildren("货");
+  avatarFilename.textContent = "未选择文件";
   const file = avatarInput.files[0];
   if (!file) return;
   if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
@@ -137,12 +154,16 @@ avatarInput.addEventListener("change", () => {
   }
   const reader = new FileReader();
   reader.onload = () => {
+    avatarFilename.textContent = file.name;
     const image = document.createElement("img");
     image.src = String(reader.result);
     image.alt = "头像预览";
     avatarPreview.replaceChildren(image);
   };
-  reader.onerror = () => showError(registerError, "无法读取头像，请重新选择");
+  reader.onerror = () => {
+    avatarFilename.textContent = "未选择文件";
+    showError(registerError, "无法读取头像，请重新选择");
+  };
   reader.readAsDataURL(file);
 });
 
@@ -209,7 +230,7 @@ registerForm.addEventListener("submit", async (event) => {
   const nickname = document.getElementById("register-nickname").value.trim();
   const password = document.getElementById("register-password").value;
   const confirm = document.getElementById("register-confirm").value;
-  const role = registerRole.value;
+  const role = selectedRole();
   const approverRegistrationCode = approverCode.value;
   if (nickname.length < 2 || nickname.length > 24) {
     showError(registerError, "昵称长度应为 2-24 个字符");

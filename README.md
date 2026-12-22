@@ -4,7 +4,7 @@
 内存台账** 的受控仓储 Agent。默认模型为 DeepSeek V4.1 Flash（`deepseek-flash`），
 未配置 API Key 时确定性规则快路径仍可完成全部标准业务。
 
-当前版本：`0.8.0`。
+当前版本：`0.11.0`。
 
 ## 核心边界
 
@@ -32,6 +32,7 @@
 
 详细设计：
 
+- [PRD V2.0 实施与验收](docs/PRD_V2实施与验收.md) · 主管工作台、多仓测算、逐仓确认、回执归档
 - [架构与请求链路](docs/ARCHITECTURE.md)
 - [权限矩阵](docs/PERMISSIONS.md)
 - [部署、迁移与备份恢复](docs/DEPLOYMENT.md)
@@ -91,6 +92,12 @@ APP_ENV=development
   重新启用也不会恢复旧会话。
 - 主管在后台控制页创建一次性审批人邀请、查看脱敏状态并撤销。明文注册码仅在创建
   时返回一次，数据库只保存 SHA-256 哈希；注册与消耗次数在同一事务完成。
+- 工单支持审批意见、驳回原因和版本号；状态被其他主管更新后，旧版本提交返回 HTTP
+  409，不会覆盖新状态。工作台显示最近 15 分钟活跃成员、库存变更和审批动态。
+- 需要审批的操作可指定合格主管；指定工单只能由被指定人审批或驳回，其他主管
+  返回 403。支持主管按版本锁改派并记录改派原因和完整审计。
+- 主管工作台提供“审批中心”窗口和待办徽标，按待我审批、未指定、团队只读和
+  已处理分类；支持搜索、仓库筛选、分页、审批意见、冲突刷新和自动轮询。
 - 生产环境禁用静态 `APPROVER_REGISTRATION_CODE` 兼容入口，只接受邀请。
 - 仓库范围：`WH-A`、`WH-B`、`WH-C`。未配置范围在开发演示中兼容全仓，在
   `APP_ENV=production` 中默认无仓库权限（失败关闭）。
@@ -133,9 +140,12 @@ APP_ENV=development
 | `/auth/login` `/auth/register` | POST | 登录、验证码/邀请注册 |
 | `/auth/me` `/auth/password` | GET/POST | 当前身份、自主改密 |
 | `/auth/sessions/revoke-all` `/auth/logout` | POST | 撤销全部设备、注销当前会话 |
+| `/approvers/eligible` | GET | 查询有效且具备仓库权限的主管审批人 |
+| `/approvals` `/approvals/inbox` `/approvals/summary` | GET | 主管审批中心入口、分页收件箱与待办徽标 |
 | `/chat` | POST | 自然语言业务入口 |
 | `/approve` `/reject` | POST | 主管审批/驳回（申请人不能自审） |
-| `/stock` `/dashboard` `/tickets` `/history` | GET | 按身份和仓库范围限定的工作台数据 |
+| `/tickets/{id}/assign` | POST | 主管改派待审批工单（需要版本号和原因） |
+| `/stock` `/dashboard` `/tickets` `/tickets/history` `/history` | GET | 按身份和仓库范围限定的工作台、协作动态和工单历史 |
 | `/knowledge/search` `/knowledge/evaluation` | GET | RAG 检索、主管评测 |
 | `/audit` | GET | 兼容的最近事件数组（按角色脱敏） |
 | `/admin/audit` | GET | 日期、用户、事件、会话、工单、单号、仓库、状态、文本筛选及分页 |

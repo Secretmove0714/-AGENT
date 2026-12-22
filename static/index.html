@@ -4,7 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>货物管理 Agent</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23175cd3'/%3E%3Cpath d='M17 23l15-8 15 8v18l-15 8-15-8V23zm15-2l-7 4 7 4 7-4-7-4zm-9 8v11l6 3V32l-6-3zm18 0l-6 3v11l6-3V29z' fill='white'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/css/index.css">
+<link rel="stylesheet" href="/static/css/approvals.css">
 </head>
 <body>
 <a class="skip-link" href="#main">跳到主要内容</a>
@@ -26,6 +28,10 @@
       <span class="user-avatar-fallback" id="user-avatar-fallback" aria-hidden="true">员</span>
       <span id="user-label" aria-live="polite">身份校验中…</span>
     </span>
+    <button class="icon-button approval-entry" id="approval-center-button" type="button" hidden>
+      审批中心
+      <span class="approval-badge" id="approval-badge">0</span>
+    </button>
     <label class="field" for="session">
       会话
       <input id="session" value="web-1" title="会话 ID" autocomplete="off">
@@ -56,6 +62,13 @@
       <button class="chip" data-fill="库存不足怎么处理">知识库问答</button>
       <button class="chip" data-fill="从A仓出库600箱牛奶">触发审批</button>
     </div>
+    <div class="approver-bar">
+      <label for="approver-select">指定审批人</label>
+      <select id="approver-select" aria-describedby="approver-help">
+        <option value="">自动分配 · 任意有权限主管</option>
+      </select>
+      <span class="approver-help" id="approver-help">仅对需要审批的操作生效</span>
+    </div>
     <div class="composer">
       <input id="input" placeholder="例如：从A仓调30箱酸奶到B仓（回车发送）" autocomplete="off" aria-label="输入业务指令">
       <button id="send" type="button">发送</button>
@@ -68,6 +81,7 @@
         <h2>库存工作台</h2>
         <p id="as-of">正在读取实时数据</p>
       </div>
+      <button class="soft-button" id="open-plan" hidden>多仓调拨</button>
       <button class="soft-button" id="refresh">刷新</button>
     </div>
     <div class="dashboard-scroll">
@@ -90,6 +104,16 @@
         </div>
       </div>
 
+      <section class="dashboard-section collaboration-section">
+        <div class="section-head">
+          <h3>协作动态</h3>
+          <span class="section-hint">最近 15 分钟</span>
+          <span class="section-count" id="active-user-count">0 人在线</span>
+        </div>
+        <div class="presence-strip" id="active-users"></div>
+        <div class="list activity-list" id="activity-list"></div>
+      </section>
+
       <section class="dashboard-section">
         <div class="section-head">
           <h3>低库存</h3>
@@ -104,6 +128,24 @@
           <span class="section-count" id="expiry-count">0</span>
         </div>
         <div class="list" id="expiry-list"></div>
+        <details><summary id="expiry-other-title">过期与缺少效期</summary>
+          <div class="list" id="expiry-other"></div>
+        </details>
+      </section>
+      <section class="dashboard-section" id="scenario-panel" hidden>
+        <details>
+          <summary>经营测算与调拨草稿</summary>
+          <p class="row-meta">按当前库存与手填数据测算。过期、缺效期批次不计入可用量。留空的指标不参与计算。</p>
+          <form id="scenario-form">
+            <label>商品与调出仓<select class="stock-search" id="scenario-src" aria-label="商品与调出仓" required></select></label>
+            <label>调入仓<select class="stock-search" id="scenario-dst" aria-label="调入仓"></select></label>
+            <label>台账日报日期<input type="date" name="day" id="report-day" aria-label="台账日报日期" class="stock-search"></label>
+            <div id="scenario-fields"></div>
+            <button type="submit" class="stock-search">测算建议</button>
+          </form>
+          <output id="scenario-output" aria-live="polite"></output>
+          <button type="button" id="scenario-draft" class="stock-search" hidden>生成调拨草稿</button>
+        </details>
       </section>
 
       <section class="dashboard-section">
@@ -119,6 +161,13 @@
           <h3>库存明细</h3>
           <span class="section-count" id="inventory-count">0</span>
         </div>
+        <details>
+          <summary>常用库存筛选</summary>
+          <select id="pref-warehouse" aria-label="常用仓库" class="stock-search"></select>
+          <select id="pref-unit" aria-label="常用单位" class="stock-search"></select>
+          <button type="button" id="save-pref">保存到此设备</button>
+          <button type="button" id="clear-pref">清除偏好</button>
+        </details>
         <input class="stock-search" id="stock-filter" placeholder="筛选商品、SKU 或仓库" aria-label="筛选库存明细">
         <div class="stock-list" id="stock-list"></div>
       </section>
@@ -126,6 +175,101 @@
   </aside>
 </div>
 
+<div class="approval-overlay" id="approval-overlay" hidden>
+  <section class="approval-window" id="approval-window" role="dialog"
+           aria-modal="true" aria-labelledby="approval-title" tabindex="-1">
+    <header class="approval-window-head">
+      <div>
+        <h2 id="approval-title">审批中心</h2>
+        <p id="approval-updated" aria-live="polite">正在读取员工审批请求…</p>
+      </div>
+      <div class="approval-window-actions">
+        <button class="soft-button" id="approval-refresh" type="button">刷新</button>
+        <button class="approval-close" id="approval-close" type="button" aria-label="关闭审批中心">×</button>
+      </div>
+    </header>
+    <div class="approval-stats" aria-label="审批汇总">
+      <div class="approval-stat mine"><span>待我审批</span><strong id="approval-stat-mine">—</strong></div>
+      <div class="approval-stat"><span>未指定审批人</span><strong id="approval-stat-unassigned">—</strong></div>
+      <div class="approval-stat"><span>团队待审批</span><strong id="approval-stat-all">—</strong></div>
+      <div class="approval-stat"><span>已处理</span><strong id="approval-stat-processed">—</strong></div>
+    </div>
+    <div class="approval-tools">
+      <input class="text-input approval-search" id="approval-search" type="search"
+             maxlength="200" placeholder="搜索工单号、申请人、SKU 或商品"
+             aria-label="搜索审批请求">
+      <select class="approval-filter" id="approval-scope" aria-label="审批范围">
+        <option value="pending_for_me">待我审批</option>
+        <option value="unassigned">未指定审批人</option>
+        <option value="processing">处理中</option>
+        <option value="review">待核对</option>
+        <option value="pending_all">团队待审批（只读）</option>
+        <option value="approved">已通过</option>
+        <option value="rejected">已驳回</option>
+        <option value="processed">已处理</option>
+        <option value="all">全部工单</option>
+      </select>
+      <select class="approval-filter" id="approval-warehouse" aria-label="按仓库筛选">
+        <option value="">全部仓库</option>
+        <option value="WH-A">WH-A</option>
+        <option value="WH-B">WH-B</option>
+        <option value="WH-C">WH-C</option>
+      </select>
+    </div>
+    <div class="approval-layout">
+      <aside class="approval-queue" aria-label="审批队列">
+        <div class="approval-list" id="approval-list" role="list"></div>
+        <footer class="approval-pagination">
+          <button class="soft-button" id="approval-prev" type="button">上一页</button>
+          <span id="approval-page-info">第 1 页</span>
+          <button class="soft-button" id="approval-next" type="button">下一页</button>
+        </footer>
+      </aside>
+      <article class="approval-detail" id="approval-detail" tabindex="-1" aria-live="polite">
+        <div class="approval-detail-empty">
+          <div class="approval-detail-icon" aria-hidden="true">审</div>
+          <h3>选择一条审批请求</h3>
+          <p>员工提交的入库、出库、调拨和盘点请求会显示在这里。</p>
+        </div>
+      </article>
+    </div>
+  </section>
+</div>
+<div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+<dialog id="plan-dialog" aria-labelledby="plan-heading">
+  <header><div><h2 id="plan-heading">临期调拨工作台</h2>
+    <p>先核对批次、销量和在途，再测算各仓分配量及预计到期剩余。生成草稿后逐仓确认。</p></div>
+    <button id="plan-close" type="button" class="soft-button">关闭</button></header>
+  <div class="plan-tools">
+    <button class="soft-button" id="plan-new">新建测算</button>
+    <input aria-label="调拨任务号" id="plan-number" placeholder="粘贴任务号以恢复进度">
+    <button class="soft-button" id="plan-load">查进度</button>
+  </div>
+  <div id="plan-alert" role="status" aria-live="polite"></div>
+  <form id="plan-form">
+    <h3>1　选择调出批次</h3>
+    <label>调出仓 / 商品 / 批次 / 剩余效期<select aria-label="调出批次" id="plan-lot" required></select></label>
+    <div class="plan-fields">
+      <label>临期窗口（天）<input id="plan-window" type="number" min="1" max="365" value="30" required aria-label="临期窗口"></label>
+      <label>安全库存<input id="plan-reserve" type="number" min="0" required aria-label="安全库存"></label>
+      <label>数据来源及补录原因<input id="plan-note" required maxlength="300" aria-label="数据来源及补录原因"></label>
+    </div>
+    <h3>2　核对销售、在途与接收能力</h3>
+    <p>输入近 30 天净销量和今日在途量，零值请明确填写。接收仓的可消耗量为到货后、到期前的接收上限。</p>
+    <div id="plan-sites"></div>
+    <details><summary>从业务系统导入 JSON 数据</summary>
+      <label><input type="checkbox" id="plan-server" aria-label="使用服务器只读数据源"> 使用服务器配置的只读数据源</label>
+      <p>可上传销售、退货、在途行数组。系统按来源与源单行去重。上传后以文件为准，切换批次会清空文件。</p>
+      <input type="file" accept=".json,application/json" id="plan-file" aria-label="导入来源数据">
+      <button id="plan-template" type="button" class="soft-button">下载字段样例</button>
+    </details>
+    <button type="submit" class="primary">生成只读建议</button>
+  </form>
+  <section id="plan-result" hidden></section>
+</dialog>
+<script src="/static/js/decisions.js" defer></script>
 <script src="/static/js/index.js" defer></script>
+<script src="/static/js/approvals.js" defer></script>
 </body>
 </html>

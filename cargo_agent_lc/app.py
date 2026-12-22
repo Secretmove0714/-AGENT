@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -40,7 +42,7 @@ from .errors import (
 from .image_safety import AVATAR_MAX_BYTES as AVATAR_MAX_BYTES
 from .network import client_ip, external_scheme
 from .observability import configure_logging, observability_middleware
-from .routers import admin, auth, system, workbench
+from .routers import admin, approvals, auth, decisions, system, workbench
 from .services.avatar_service import (
     AVATAR_DATA_URL_MAX_LENGTH as AVATAR_DATA_URL_MAX_LENGTH,
     decode_avatar_data_url as decode_avatar_data_url,
@@ -95,9 +97,33 @@ async def lifespan(application: FastAPI):
         audit_log=audit_log,
         model_quota_check=model_quota_check,
     )
+    from .tools import deliver_audit
+    from .services.approval_service import recover_stale_tickets
+
+    async def retry_audits():
+        while True:
+            try:
+                await asyncio.to_thread(recover_stale_tickets, store, audit_log)
+                batch = await asyncio.to_thread(store.pending_audits)
+                for order, events in batch:
+                    await asyncio.to_thread(deliver_audit, store, audit_log, order, events)
+            except Exception:
+                logging.getLogger(__name__).exception("inventory_audit_retry_failed")
+            try:
+                import time
+                retention = int(os.getenv("RECEIPT_ARCHIVE_DAYS", "90"))
+                if retention > 0:
+                    await asyncio.to_thread(store.archive_receipts, time.time() - retention * 86400)
+            except Exception:
+                logging.getLogger(__name__).exception("receipt_archive_failed")
+            await asyncio.sleep(30)
+
+    worker = asyncio.create_task(retry_audits())
     try:
         yield
     finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
         auth_manager.close()
         close_store = getattr(store, "close", None)
         if callable(close_store):
@@ -253,6 +279,8 @@ async def unhandled_exception_handler(
 
 
 app.include_router(auth.router)
+app.include_router(approvals.router)
+app.include_router(decisions.router)
 app.include_router(workbench.router)
 app.include_router(admin.router)
 app.include_router(system.router)
@@ -277,7 +305,11 @@ def static_file(file_path: str, request: Request):
     public_files = {"login.html", "css/login.css", "js/login.js"}
     if file_path not in public_files and optional_identity(request) is None:
         return RedirectResponse("/login", status_code=303)
-    return FileResponse(requested)
+    response = FileResponse(requested)
+    # 静态页面与脚本没有内容哈希文件名，必须每次重新验证 ETag，
+    # 防止新版 HTML 与旧版 CSS/JS 混用导致布局错乱。
+    response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 if __name__ == "__main__":

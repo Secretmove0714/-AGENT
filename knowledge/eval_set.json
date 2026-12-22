@@ -3,43 +3,71 @@
     "id": "no-stock",
     "query": "库存不足怎么处理",
     "answerable": true,
-    "expected_sources": ["常见问题.md"],
-    "expected_terms": ["库存不足"]
+    "expected_sources": [
+      "常见问题.md"
+    ],
+    "expected_terms": [
+      "库存不足"
+    ]
   },
   {
     "id": "fefo",
     "query": "FEFO 是什么规则",
     "answerable": true,
-    "expected_sources": ["仓储操作规范.md"],
-    "expected_terms": ["FEFO"]
+    "expected_sources": [
+      "仓储操作规范.md"
+    ],
+    "expected_terms": [
+      "FEFO"
+    ]
   },
   {
     "id": "idempotency",
     "query": "为什么重复提交没有再次扣减",
     "answerable": true,
-    "expected_sources": ["常见问题.md"],
-    "expected_terms": ["重复"]
+    "expected_sources": [
+      "常见问题.md"
+    ],
+    "expected_terms": [
+      "重复"
+    ]
   },
   {
     "id": "transfer-approval",
     "query": "调拨需要哪些审批",
     "answerable": true,
-    "expected_sources": ["审批与安全规则.md", "仓储操作规范.md", "系统使用说明.md", "常见问题.md"],
-    "expected_terms": ["审批"]
+    "expected_sources": [
+      "审批与安全规则.md",
+      "仓储操作规范.md",
+      "系统使用说明.md",
+      "常见问题.md"
+    ],
+    "expected_terms": [
+      "审批"
+    ]
   },
   {
     "id": "stocktake-adjust",
     "query": "盘点后什么时候才调整库存",
     "answerable": true,
-    "expected_sources": ["仓储操作规范.md", "系统使用说明.md"],
-    "expected_terms": ["盘点"]
+    "expected_sources": [
+      "仓储操作规范.md",
+      "系统使用说明.md"
+    ],
+    "expected_terms": [
+      "盘点"
+    ]
   },
   {
     "id": "approval-recheck",
     "query": "主管审批时为什么要重新检查库存",
     "answerable": true,
-    "expected_sources": ["审批与安全规则.md"],
-    "expected_terms": ["复核"]
+    "expected_sources": [
+      "审批与安全规则.md"
+    ],
+    "expected_terms": [
+      "复核"
+    ]
   },
   {
     "id": "no-answer-1",
@@ -49,6 +77,383 @@
   {
     "id": "no-answer-2",
     "query": "公司年会抽奖地点在哪里",
+    "answerable": false
+  },
+  {
+    "id": "kb-9",
+    "query": "角色权限有何区别",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-10",
+    "query": "warehouse_keeper 有没有审批权限",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-11",
+    "query": "supervisor 可以驳回工单吗",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-12",
+    "query": "什么情况会触发超配额审批",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-13",
+    "query": "货值阈值超限会创建工单吗",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-14",
+    "query": "如何做审批复核",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-15",
+    "query": "模型安全边界在哪里",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-16",
+    "query": "ActionProposal 可以改风险结论吗",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-17",
+    "query": "幂等指纹包含什么",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-18",
+    "query": "同源请求的 Origin 有什么要求",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-19",
+    "query": "Session Cookie 的 HttpOnly 设置",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-20",
+    "query": "SameSite 如何设置",
+    "answerable": true,
+    "expected_sources": [
+      "审批与安全规则.md"
+    ]
+  },
+  {
+    "id": "kb-21",
+    "query": "个人昵称和密码登录方式",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-22",
+    "query": "审批人自助注册要一次性邀请吗",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-23",
+    "query": "兼容角色入口怎么用",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-24",
+    "query": "库存查询示例",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-25",
+    "query": "调拨操作标准表达",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-26",
+    "query": "盘点操作如何输入",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-27",
+    "query": "会话与追踪如何查看",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-28",
+    "query": "trace_id 和 agents 在哪里",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-29",
+    "query": "健康检查探针有哪些",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-30",
+    "query": "/health/ready 检查什么",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-31",
+    "query": "/metrics 谁可访问",
+    "answerable": true,
+    "expected_sources": [
+      "系统使用说明.md"
+    ]
+  },
+  {
+    "id": "kb-32",
+    "query": "入库规则有哪些",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-33",
+    "query": "入库默认保质期",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-34",
+    "query": "生成入库单后回读哪边库存",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-35",
+    "query": "出库规则如何选择批次",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-36",
+    "query": "调拨规则对调出仓和调入仓的限制",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-37",
+    "query": "调拨批次分配合计应等于什么",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-38",
+    "query": "指定批次的 FEFO 分配顺序",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-39",
+    "query": "First Expired First Out 的意思",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-40",
+    "query": "盘亏如何跨批次分摊",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-41",
+    "query": "无效 SKU 会硬阻断吗",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-42",
+    "query": "盘点规则中实盘数量的作用",
+    "answerable": true,
+    "expected_sources": [
+      "仓储操作规范.md"
+    ]
+  },
+  {
+    "id": "kb-43",
+    "query": "为什么需要主管审批",
+    "answerable": true,
+    "expected_sources": [
+      "常见问题.md"
+    ]
+  },
+  {
+    "id": "kb-44",
+    "query": "为什么模型不能直接改库存",
+    "answerable": true,
+    "expected_sources": [
+      "常见问题.md"
+    ]
+  },
+  {
+    "id": "kb-45",
+    "query": "知识库没有答案怎么办",
+    "answerable": true,
+    "expected_sources": [
+      "常见问题.md"
+    ]
+  },
+  {
+    "id": "kb-46",
+    "query": "库存不足怎么办",
+    "answerable": true,
+    "expected_sources": [
+      "常见问题.md"
+    ]
+  },
+  {
+    "id": "kb-47",
+    "query": "重复提交为何没有再次扣减",
+    "answerable": true,
+    "expected_sources": [
+      "常见问题.md"
+    ]
+  },
+  {
+    "id": "na-48",
+    "query": "叉车驾照考试报名地点",
+    "answerable": false
+  },
+  {
+    "id": "na-49",
+    "query": "宿舍水费单价",
+    "answerable": false
+  },
+  {
+    "id": "na-50",
+    "query": "年假天数",
+    "answerable": false
+  },
+  {
+    "id": "na-51",
+    "query": "食堂菜单",
+    "answerable": false
+  },
+  {
+    "id": "na-52",
+    "query": "员工班车几点发车",
+    "answerable": false
+  },
+  {
+    "id": "na-53",
+    "query": "纸箱采购合同编号",
+    "answerable": false
+  },
+  {
+    "id": "na-54",
+    "query": "打印机硒鼓型号",
+    "answerable": false
+  },
+  {
+    "id": "na-55",
+    "query": "暴雨停工通知",
+    "answerable": false
+  },
+  {
+    "id": "na-56",
+    "query": "物业报修电话",
+    "answerable": false
+  },
+  {
+    "id": "na-57",
+    "query": "春节放假安排",
+    "answerable": false
+  },
+  {
+    "id": "na-58",
+    "query": "发票抬头税号",
+    "answerable": false
+  },
+  {
+    "id": "na-59",
+    "query": "团建预算上限",
+    "answerable": false
+  },
+  {
+    "id": "na-60",
+    "query": "工服领取时间",
     "answerable": false
   }
 ]

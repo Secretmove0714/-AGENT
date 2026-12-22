@@ -22,6 +22,11 @@ class PgAuditBackend:
         with self.pool.connection() as conn, conn.transaction():
             # 固定 key 的事务级 advisory lock，只在审计追加事务内生效。
             conn.execute("SELECT pg_advisory_xact_lock(782341001)")
+            if event.get("event_id"):
+                existing = conn.execute("SELECT payload FROM audit_events WHERE event_id=%s",
+                                        (event["event_id"],)).fetchone()
+                if existing:
+                    return existing[0]
             row = conn.execute(
                 "SELECT event_hash FROM audit_events ORDER BY seq DESC LIMIT 1"
             ).fetchone()

@@ -11,8 +11,9 @@ from __future__ import annotations
 import json
 import os
 import threading
+from contextlib import contextmanager
+from copy import deepcopy
 import time
-import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -24,6 +25,8 @@ if __package__ in (None, ""):
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     __package__ = "cargo_agent_lc"
+
+from .request_identity import approval_id, inventory_expectation
 
 from . import config
 from .models import MoveRecord, SkuInfo, StockLine
@@ -53,6 +56,9 @@ class Store:
         self._move_seq = 1
         self._order_seq = 1
         self.catalog: dict[str, SkuInfo] = {}
+        self._workflows = {}
+        self._archive = {}
+        self._outbox = {}
         self.orders: dict[str, dict] = {}
         self.moves: list[MoveRecord] = []
         self.approvals: dict[str, dict] = {}
@@ -159,13 +165,67 @@ class Store:
             return out
 
     # ------------------------------------------------------------------ 快照持久化
-    def autosave(self) -> None:
+    def consume_draft(self, session, code):
+        with self._lock:
+            if not session.draft or session.draft["code"] != code:
+                return False
+            session.draft = None
+            self.save_snapshot()
+            return True
+
+    @contextmanager
+    def inventory_transaction(self, key, owner, sku, ticket_version=None):
+        """Keep the write and receipt invisible until both can be saved."""
+        with self._lock:
+            if self.idem_states.get(key, {}).get("owner") != owner:
+                raise ValueError("请求已被重新认领")
+            if ticket_version is not None:
+                ticket = self.approvals.get(key.removeprefix("ticket/"), {})
+                if ticket.get("status") != "processing" or ticket.get("version") != ticket_version:
+                    raise ValueError("工单已更新，请刷新")
+            original = (self._lines, self.orders, self.moves, self._order_seq,
+                        self._move_seq, self.idem, self.idem_states, self._outbox)
+            self._lines = {k: deepcopy(v) if v.sku == sku else v
+                           for k, v in self._lines.items()}
+            self.orders = self.orders.copy()
+            self.moves = self.moves.copy()
+            self.idem = self.idem.copy()
+            self.idem_states = self.idem_states.copy()
+            self._outbox = self._outbox.copy()
+            self._staging = True
+            try:
+                yield
+                self.save_snapshot()
+            except BaseException:
+                (self._lines, self.orders, self.moves, self._order_seq,
+                 self._move_seq, self.idem, self.idem_states, self._outbox) = original
+                raise
+            finally:
+                self._staging = False
+
+    def enqueue_audit(self, order, events):
+        with self._lock:
+            self._outbox[order] = events
+
+    def pending_audits(self):
+        with self._lock:
+            return list(self._outbox.items())[:100]
+
+    def acknowledge_audit(self, order):
+        with self._lock:
+            self._outbox.pop(order, None)
+            self._autosave()
+
+    def autosave(self, session=None) -> None:
         """公开入口：供编排层在每轮回复落定后保存（会话历史在工具执行后才写入）。"""
-        self._autosave()
+        with self._lock:
+            self._autosave()
 
     def _autosave(self) -> None:
         """写操作成功后调用（已持有锁或无并发窗口）。失败不阻断业务。"""
         if not self.snapshot_path:
+            return
+        if getattr(self, "_staging", False):
             return
         try:
             self.save_snapshot()
@@ -187,6 +247,9 @@ class Store:
                     for l in self._lines.values() if l.qty != 0
                 ],
                 "orders": self.orders,
+                "workflows": self._workflows,
+                "archive": self._archive,
+                "outbox": self._outbox,
                 "approvals": self.approvals,
                 "idem": self.idem,
                 "idem_states": self.idem_states,
@@ -216,6 +279,9 @@ class Store:
                     prod_date=date.fromisoformat(row["prod_date"]) if row.get("prod_date") else None,
                     exp_date=date.fromisoformat(row["exp_date"]) if row.get("exp_date") else None,
                 )
+            self._workflows = data.get("workflows", {})
+            self._archive = data.get("archive", {})
+            self._outbox = data.get("outbox", {})
             self.orders = data.get("orders", {})
             self.approvals = data.get("approvals", {})
             self.idem = data.get("idem", {})
@@ -406,7 +472,7 @@ class Store:
                              operator=operator, idem_key=idem_key)
             order = {
                 "order_no": order_no, "kind": "stocktake", "sku": sku,
-                "from": warehouse, "to": warehouse, "qty": abs(diff),
+                "from": warehouse, "to": warehouse, "qty": abs(diff), "adjustment": diff,
                 "status": "done", "operator": operator,
                 "created_at": datetime.now().isoformat(timespec="seconds"),
             }
@@ -416,8 +482,46 @@ class Store:
                     "after": self.total(sku, warehouse)}
 
     # ------------------------------------------------------------------ 幂等 & 审批
+    def workflow(self, key):
+        with self._lock:
+            return deepcopy(self._workflows.get(key, {}))
+
+    def update_workflow(self, key, change):
+        with self._lock:
+            old = self._workflows.get(key)
+            data = deepcopy(old or {})
+            result = change(data)
+            if data != old:
+                self._workflows[key] = data
+                try:
+                    self.save_snapshot()
+                except BaseException:
+                    if old is None:
+                        del self._workflows[key]
+                    else:
+                        self._workflows[key] = old
+                    raise
+            return deepcopy(result)
+
+    def archive_receipts(self, cutoff):
+        with self._lock:
+            pending = [k for k, v in self.idem.items()
+                       if k.startswith(("req/", "ticket/")) and v.get("order_no")
+                       and k not in self._archive and v["ts"] < cutoff
+                       and v["order_no"] not in self._outbox
+                       and (not k.startswith("ticket/") or
+                            self.approvals.get(k[7:], {}).get("status") == "approved")][:200]
+            for k in pending:
+                self._archive[k] = self.idem[k]["payload"]
+                self.idem[k]["payload"] = {"archived": True}
+            if pending:
+                self.save_snapshot()
+            return len(pending)
+
     def idem_get(self, key: str) -> dict | None:
         with self._lock:
+            if key in self._archive:
+                return {**self.idem[key], "payload": deepcopy(self._archive[key])}
             return self.idem.get(key)
 
     def idem_put(self, key: str, payload: dict) -> None:
@@ -454,10 +558,10 @@ class Store:
             else max(1, int(lease_seconds))
         )
         with self._lock:
-            cached = self.idem.get(key)
+            cached = self.idem_get(key)
             if isinstance(cached, dict):
                 cached_at = float(cached.get("ts", 0.0))
-                if current - cached_at <= config.IDEM_WINDOW_SECONDS:
+                if key.startswith(("req/", "ticket/")) or current - cached_at <= config.IDEM_WINDOW_SECONDS:
                     return "replayed", dict(cached)
                 self.idem.pop(key, None)
 
@@ -540,7 +644,8 @@ class Store:
 
     def _prune_idem_locked(self, now: float) -> None:
         if len(self.idem) > config.IDEM_MAX_ENTRIES:
-            for old_key in list(self.idem)[:len(self.idem) - config.IDEM_MAX_ENTRIES]:
+            legacy = [k for k in self.idem if not k.startswith(("req/", "ticket/"))]
+            for old_key in legacy[:-config.IDEM_MAX_ENTRIES]:
                 self.idem.pop(old_key, None)
         if len(self.idem_states) <= config.IDEM_STATE_MAX_ENTRIES:
             return
@@ -559,42 +664,148 @@ class Store:
             if len(self.idem_states) <= config.IDEM_STATE_MAX_ENTRIES:
                 break
 
-    def create_ticket(self, payload: dict) -> str:
+    def create_ticket(
+        self,
+        payload: dict,
+        *,
+        assignment: dict | None = None,
+    ) -> str:
+        payload = {**payload, "atomic_receipt": True, "expectation": inventory_expectation.get()}
+        assignment = assignment or {}
+        now = datetime.now().isoformat(timespec="seconds")
+        designated = assignment.get("assignment_mode") == "designated"
         with self._lock:
-            ticket_id = f"AP{uuid.uuid4().hex[:8].upper()}"
+            ticket_id = approval_id()
+            if ticket_id in self.approvals:
+                return ticket_id
             self.approvals[ticket_id] = {
                 "ticket_id": ticket_id,
                 "status": "pending",
-                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "version": 1,
+                "created_at": now,
+                "updated_at": None,
+                "approver": None,
+                "decided_by_id": None,
+                "decision_comment": None,
+                "assignment_mode": "designated" if designated else "any",
+                "assigned_approver_id": assignment.get("assigned_approver_id"),
+                "assigned_approver_name": assignment.get("assigned_approver_name"),
+                "assigned_at": now if designated else None,
+                "assigned_by_id": assignment.get("assigned_by_id"),
+                "reassignment_reason": None,
                 "payload": payload,
             }
             self._autosave()
             return ticket_id
 
+    def reporting_snapshot(self, sku, warehouse, day):
+        with self._lock:
+            return self.total(sku, warehouse), [
+                (o["created_at"][:10], o["kind"], o["from"], o["to"], o["qty"], o.get("adjustment"))
+                for o in self.orders.values()
+                if o["sku"] == sku and o["created_at"] >= day and warehouse in (o["from"], o["to"])
+            ]
+
+    def verify_receipt(self, key, data):
+        with self._lock:
+            order = self.orders.get(data["order_no"])
+            moved = sum(m.qty for m in self.moves
+                        if m.order_no == data["order_no"] and m.idem_key == key)
+            return (bool(order) and moved == data["qty"]
+                    and all(order.get(k) == data.get(k) for k in ("sku", "kind", "qty", "from", "to")))
+
     def get_ticket(self, ticket_id: str) -> dict | None:
         with self._lock:
             return self.approvals.get(ticket_id)
+
+    def stale_tickets(self, cutoff):
+        with self._lock:
+            return [dict(t) for t in self.approvals.values()
+                    if t["status"] == "processing" and (t.get("updated_at") or t["created_at"]) <= cutoff]
 
     def pending_tickets(self) -> list[dict]:
         with self._lock:
             return [t for t in self.approvals.values() if t.get("status") == "pending"]
 
+    def list_tickets(self, limit: int | None = 200) -> list[dict]:
+        with self._lock:
+            rows = sorted(
+                self.approvals.values(),
+                key=lambda ticket: (ticket["created_at"], ticket["ticket_id"]),
+                reverse=True,
+            )
+            return rows if limit is None else rows[:max(1, min(int(limit), 1000))]
+
     def transition_ticket(self, ticket_id: str, *, from_status: str,
-                          to_status: str, approver: str) -> bool:
+                          to_status: str, approver: str,
+                          approver_id: str | None = None,
+                          comment: str | None = None,
+                          expected_version: int | None = None) -> bool:
         """原子迁移工单状态，避免并发审批者同时处理同一张工单。"""
         with self._lock:
             ticket = self.approvals.get(ticket_id)
             if not ticket or ticket.get("status") != from_status:
                 return False
+            if (
+                expected_version is not None
+                and int(ticket.get("version", 1)) != int(expected_version)
+            ):
+                return False
             ticket["status"] = to_status
             ticket["approver"] = approver
             ticket["updated_at"] = datetime.now().isoformat(timespec="seconds")
-            if to_status not in {"pending", "processing"}:
+            ticket["version"] = int(ticket.get("version", 1)) + 1
+            if approver_id is not None:
+                ticket["decided_by_id"] = approver_id
+            if comment is not None:
+                ticket["decision_comment"] = comment.strip()[:500] or None
+            if to_status in {"pending", "processing", "review"}:
+                ticket["closed_at"] = None
+            else:
                 ticket["closed_at"] = ticket["updated_at"]
             self._autosave()
             return True
 
-    def close_ticket(self, ticket_id: str, status: str, approver: str) -> bool:
+    def close_ticket(self, ticket_id: str, status: str, approver: str,
+                     *, approver_id: str | None = None,
+                     comment: str | None = None,
+                     expected_version: int | None = None) -> bool:
         """关闭待处理工单；已关闭工单不会被二次覆盖。"""
         return self.transition_ticket(ticket_id, from_status="pending",
-                                      to_status=status, approver=approver)
+                                      to_status=status, approver=approver,
+                                      approver_id=approver_id, comment=comment,
+                                      expected_version=expected_version)
+
+    def assign_ticket(
+        self,
+        ticket_id: str,
+        *,
+        approver_id: str,
+        approver_name: str,
+        assigned_by_id: str | None,
+        reason: str,
+        expected_version: int | None = None,
+    ) -> bool:
+        """原子改派 pending 工单；旧版本或已处理工单不会被覆盖。"""
+        with self._lock:
+            ticket = self.approvals.get(ticket_id)
+            if not ticket or ticket.get("status") != "pending":
+                return False
+            if (
+                expected_version is not None
+                and int(ticket.get("version", 1)) != int(expected_version)
+            ):
+                return False
+            now = datetime.now().isoformat(timespec="seconds")
+            ticket.update({
+                "assignment_mode": "designated",
+                "assigned_approver_id": approver_id,
+                "assigned_approver_name": approver_name,
+                "assigned_at": now,
+                "assigned_by_id": assigned_by_id,
+                "reassignment_reason": reason.strip()[:500],
+                "updated_at": now,
+                "version": int(ticket.get("version", 1)) + 1,
+            })
+            self._autosave()
+            return True

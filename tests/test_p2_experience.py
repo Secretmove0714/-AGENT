@@ -42,7 +42,7 @@ class TestStaticAssetsAndAccessibility(unittest.TestCase):
                 self.assertNotRegex(html, r"\son(?:click|change|submit|load)\s*=")
                 for asset in re.findall(r'(?:href|src)="(/static/(?:css|js)/[^"]+)"', html):
                     self.assertTrue(
-                        (ROOT / asset.lstrip("/")).is_file(),
+                        (ROOT / asset.split("?", 1)[0].lstrip("/")).is_file(),
                         f"missing asset {asset}",
                     )
 
@@ -82,6 +82,11 @@ class TestStaticAssetsAndAccessibility(unittest.TestCase):
             self.assertEqual(client.get("/login").status_code, 200)
             self.assertEqual(client.get("/static/css/login.css").status_code, 200)
             self.assertEqual(client.get("/static/js/login.js").status_code, 200)
+            for asset in ("/static/css/login.css", "/static/js/login.js"):
+                self.assertEqual(
+                    client.get(asset).headers.get("cache-control"),
+                    "no-cache",
+                )
             protected = client.get("/static/css/index.css", follow_redirects=False)
             self.assertEqual(protected.status_code, 303)
             headers = client.get("/health").headers

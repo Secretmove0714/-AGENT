@@ -49,7 +49,7 @@ flowchart LR
 
 ## 原子幂等
 
-幂等键保持为 `session_id + 动作指纹`，窗口 300 秒；动作指纹字段含义未变。
+工作台使用账号与请求号绑定请求参数，审批执行按工单号去重。未传 request_id 时仍以会话与动作指纹为键，窗口为 300 秒。
 
 ```mermaid
 stateDiagram-v2
@@ -65,7 +65,7 @@ stateDiagram-v2
 - `Store` 用 `RLock` 原子更新状态机，并写入 JSON 快照。
 - `PgStore` 用行锁事务和 `idem_cache.status / owner / lease_until` 串行化同键请求。
 - 并发重复请求最多一个进入执行，其他返回 `replayed` 或明确的 `processing`。
-- 失败会立即释放占位；成功后才写入首次结果供重放。
+- 明确失败时释放占位。提交结果未知时提示核对，已入账的操作通过原回执重放。库存、流水、单据、幂等回执与审计待发事件共同提交。
 
 ## 审计可靠性
 
@@ -88,7 +88,7 @@ stateDiagram-v2
 
 ## 数据与迁移
 
-`migrations.py` 维护 SQLite 3 个版本、PostgreSQL 4 个版本。生产可先执行迁移，
+`migrations.py` 维护 SQLite 3 个版本、PostgreSQL 9 个版本。生产可先执行迁移，
 再设 `AUTO_MIGRATE=0` 禁止启动时自动迁移。数据库结构兼容 0.7.0 已有数据。
 
 ## RAG 治理
@@ -96,3 +96,18 @@ stateDiagram-v2
 知识文档支持 `version`、`effective_from`、`expires_at`、`owner`、`status` 头信息。
 过期、未生效或非 active 文档不进入索引。`knowledge/eval_set.json` 保存评测问题，
 `KnowledgeBase.evaluate()` 统计 Recall@K、MRR、来源正确率和无答案拒答率。
+
+## 恢复与会话
+
+后台每 30 秒扫描处理时间超过 5 分钟的审批，按版本更新到待核对，阻止旧执行者再次入账。回执、单据和流水匹配时补齐已通过状态，否则转人工核对。新协议工单确认无入账记录后可由主管填写依据，恢复待审批。后台另行重试审计待发事件，不重复调用库存工具。
+
+PostgreSQL 按会话加载并按轮次增量保存，调拨确认码在提交前一次性消费。部署说明和限制见 [PRD 实施与验收](PRD实施与验收.md)。
+
+## V2.0 多仓调拨与回执
+
+- `services/duplicates.py` 在仓储提案解析后、风险检查前比对账号和业务字段。PostgreSQL 使用 `workflow_state` 行锁认领同一业务，实际库存写入仍由执行服务的请求号保护。
+- `services/pg_inbox.py` 在同一只读事务中执行授权范围过滤、检索、状态计数和稳定排序分页。
+- `routers/decisions.py` 负责鉴权与版本提交。`services/decisions.py` 负责只读测算、独立复算、逐行提交和回执核对。方案记录和库存写入分开提交，断连后根据明细请求号找回单据。
+- 归档只转移回执内容。请求号、原单号仍保存在 `idem_cache`，归档内容保存在 `receipt_archive`。备份、恢复需要包含上述表及库存、单据、流水、工单和审计数据。
+
+操作和验收见 [PRD V2.0 实施与验收](PRD_V2实施与验收.md)。

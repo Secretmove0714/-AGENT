@@ -188,6 +188,10 @@ def _append_jsonl(
     mutex = _FileMutex(path)
     with mutex.hold():
         existing, _ = _read_jsonl(path)
+        if event.get("event_id"):
+            for record in reversed(existing):
+                if record.get("event_id") == event["event_id"]:
+                    return record
         chained = chain_event(event, _last_hash(existing))
         line = json.dumps(chained, ensure_ascii=False) + "\n"
         with path.open("a", encoding="utf-8") as handle:

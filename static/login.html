@@ -3,19 +3,21 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#eef2f7">
 <title>登录或注册 · 货物管理 Agent</title>
-<link rel="stylesheet" href="/static/css/login.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23175cd3'/%3E%3Cpath d='M17 23l15-8 15 8v18l-15 8-15-8V23zm15-2l-7 4 7 4 7-4-7-4zm-9 8v11l6 3V32l-6-3zm18 0l-6 3v11l6-3V29z' fill='white'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/css/login.css?v=20261215-1">
 </head>
 <body>
-<a class="skip-link" href="#main">跳到登录表单</a>
+<a class="skip-link" href="#main">跳到账户表单</a>
 <main class="login-card" id="main" tabindex="-1">
-  <div class="brand">
-    <div class="brand-mark">货</div>
+  <header class="brand">
+    <div class="brand-mark" aria-hidden="true">货</div>
     <div>
       <h1>货物管理 Agent</h1>
       <p>库存 · 风险 · 审批一体化</p>
     </div>
-  </div>
+  </header>
 
   <div class="tabs" role="tablist" aria-label="账户操作">
     <button class="tab active" id="login-tab" type="button" role="tab" tabindex="0"
@@ -25,89 +27,142 @@
   </div>
 
   <section class="panel" id="login-panel" role="tabpanel" aria-labelledby="login-tab">
-    <p class="panel-intro">使用昵称和密码登录仓储工作台。</p>
+    <div class="panel-heading">
+      <h2>欢迎回来</h2>
+      <p>使用昵称和密码进入仓储工作台。</p>
+    </div>
     <form id="login-form" novalidate>
-      <label class="field-label" for="login-nickname">昵称</label>
-      <input class="text-input" id="login-nickname" name="nickname" type="text"
-             maxlength="24" placeholder="请输入账号昵称" autocomplete="username" autofocus>
-
-      <label class="field-label" for="login-password">密码</label>
-      <div class="input-wrap">
-        <input class="text-input with-toggle" id="login-password" name="password"
-               type="password" maxlength="128" placeholder="请输入密码"
-               autocomplete="current-password">
-        <button class="toggle-password" type="button" data-toggle-for="login-password">显示</button>
+      <div class="field">
+        <label class="field-label" for="login-nickname">昵称</label>
+        <input class="text-input" id="login-nickname" name="nickname" type="text"
+               maxlength="24" placeholder="请输入账号昵称" autocomplete="username" autofocus>
       </div>
-      <div class="caps-hint" id="login-caps" role="status" hidden>Caps Lock 已开启</div>
+
+      <div class="field">
+        <label class="field-label" for="login-password">密码</label>
+        <div class="input-wrap">
+          <input class="text-input with-toggle" id="login-password" name="password"
+                 type="password" maxlength="128" placeholder="请输入密码"
+                 autocomplete="current-password">
+          <button class="toggle-password" type="button" data-toggle-for="login-password"
+                  aria-label="显示密码">显示</button>
+        </div>
+        <div class="caps-hint" id="login-caps" role="status" hidden>Caps Lock 已开启</div>
+      </div>
+
       <div class="error-message" id="login-error" role="alert" aria-live="polite" hidden></div>
       <button class="primary-button" id="login-button" type="submit">登录</button>
     </form>
+
     <div class="register-entry">
       <span>还没有账号？</span>
       <button id="register-employee-link" type="button">注册员工</button>
-      <span>或</span>
+      <span class="entry-divider" aria-hidden="true">·</span>
       <button id="register-approver-link" type="button">审批人注册</button>
     </div>
   </section>
 
   <section class="panel" id="register-panel" role="tabpanel" aria-labelledby="register-tab" hidden>
-    <p class="panel-intro">创建个人账号，昵称将作为登录账号。审批人账号需要注册码。</p>
+    <div class="panel-heading">
+      <h2>创建个人账号</h2>
+      <p>昵称将作为登录账号，注册成功后自动进入工作台。</p>
+    </div>
+
     <form id="register-form" novalidate>
       <div class="avatar-editor">
-        <div class="avatar-preview" id="avatar-preview">货</div>
+        <div class="avatar-preview" id="avatar-preview" aria-hidden="true">货</div>
         <div class="avatar-copy">
-          <label class="avatar-pick" for="avatar">
-            选择头像
-            <input id="avatar" name="avatar" type="file"
-                   accept="image/jpeg,image/png,image/webp">
-          </label>
-          <p class="avatar-help">可选，支持 JPG、PNG、WebP，最大 2 MB</p>
+          <div class="avatar-row">
+            <label class="avatar-pick" for="avatar">
+              选择头像
+              <input id="avatar" name="avatar" type="file"
+                     accept="image/jpeg,image/png,image/webp">
+            </label>
+            <span class="avatar-filename" id="avatar-filename">未选择文件</span>
+          </div>
+          <p class="avatar-help">可选 · JPG / PNG / WebP · 不超过 2 MB</p>
         </div>
       </div>
 
-      <label class="field-label" for="register-role">账号类型</label>
-      <select class="text-input" id="register-role" name="role">
-        <option value="warehouse_keeper">员工：查询库存并发起业务</option>
-        <option value="supervisor">审批人：可审批和驳回工单</option>
-      </select>
+      <fieldset class="field role-field" id="register-role">
+        <legend class="field-label">账号类型</legend>
+        <div class="role-options">
+          <label class="role-option selected" for="role-employee">
+            <input class="role-input" id="role-employee" name="role" type="radio"
+                   value="warehouse_keeper" checked>
+            <span class="role-icon" aria-hidden="true">员</span>
+            <span class="role-copy">
+              <strong>员工账号</strong>
+              <small>查询与办理业务</small>
+            </span>
+          </label>
+          <label class="role-option approver" for="role-approver">
+            <input class="role-input" id="role-approver" name="role" type="radio"
+                   value="supervisor">
+            <span class="role-icon" aria-hidden="true">审</span>
+            <span class="role-copy">
+              <strong>审批人账号</strong>
+              <small>审批与驳回工单</small>
+            </span>
+          </label>
+        </div>
+      </fieldset>
 
-      <div id="approver-code-wrap" hidden>
-        <label class="field-label" for="approver-code">审批人注册码</label>
+      <div class="field approver-field" id="approver-code-wrap" hidden>
+        <div class="field-heading">
+          <label class="field-label" for="approver-code">审批人注册码</label>
+          <span class="field-badge">仅审批人需要</span>
+        </div>
         <div class="input-wrap">
           <input class="text-input with-toggle" id="approver-code" name="approver_code"
-                 type="password" maxlength="128" placeholder="请向主管获取注册码"
-                 autocomplete="off">
-          <button class="toggle-password" type="button" data-toggle-for="approver-code">显示</button>
+                 type="password" maxlength="128" placeholder="请输入审批人注册码"
+                 autocomplete="off" aria-describedby="approver-code-help">
+          <button class="toggle-password" type="button" data-toggle-for="approver-code"
+                  aria-label="显示注册码">显示</button>
         </div>
+        <p class="field-help" id="approver-code-help">注册码仅用于创建审批人账号，不会保存在浏览器中。</p>
       </div>
 
-      <label class="field-label" for="register-nickname">昵称</label>
-      <input class="text-input" id="register-nickname" name="nickname" type="text"
-             minlength="2" maxlength="24" placeholder="2-24 个字符"
-             autocomplete="username">
+      <div class="field">
+        <label class="field-label" for="register-nickname">昵称</label>
+        <input class="text-input" id="register-nickname" name="nickname" type="text"
+               minlength="2" maxlength="24" placeholder="请输入 2–24 个字符"
+               autocomplete="username" aria-describedby="nickname-help">
+        <p class="field-help" id="nickname-help">昵称唯一，注册后将作为登录账号。</p>
+      </div>
 
-      <label class="field-label" for="register-password">设置密码</label>
-      <div class="input-wrap">
-        <input class="text-input with-toggle" id="register-password" name="password"
+      <div class="field">
+        <label class="field-label" for="register-password">设置密码</label>
+        <div class="input-wrap">
+          <input class="text-input with-toggle" id="register-password" name="password"
+                 type="password" minlength="8" maxlength="128"
+                 placeholder="至少 8 个字符" autocomplete="new-password"
+                 aria-describedby="password-help">
+          <button class="toggle-password" type="button" data-toggle-for="register-password"
+                  aria-label="显示密码">显示</button>
+        </div>
+        <p class="field-help" id="password-help">建议混合使用字母与数字，不要使用生日或常见密码。</p>
+        <div class="caps-hint" id="register-caps" role="status" hidden>Caps Lock 已开启</div>
+      </div>
+
+      <div class="field">
+        <label class="field-label" for="register-confirm">确认密码</label>
+        <input class="text-input" id="register-confirm" name="confirm"
                type="password" minlength="8" maxlength="128"
-               placeholder="至少 8 个字符" autocomplete="new-password">
-        <button class="toggle-password" type="button" data-toggle-for="register-password">显示</button>
+               placeholder="请再次输入密码" autocomplete="new-password">
       </div>
-      <div class="caps-hint" id="register-caps" role="status" hidden>Caps Lock 已开启</div>
-
-      <label class="field-label" for="register-confirm">确认密码</label>
-      <input class="text-input" id="register-confirm" name="confirm"
-             type="password" minlength="8" maxlength="128"
-             placeholder="再次输入密码" autocomplete="new-password">
 
       <div class="error-message" id="register-error" role="alert" aria-live="polite" hidden></div>
       <button class="primary-button" id="register-button" type="submit">注册并登录</button>
     </form>
   </section>
 
-  <div class="secure-note">密码将加盐哈希保存 · 登录身份由服务器安全校验</div>
+  <footer class="secure-note">
+    <span class="secure-dot" aria-hidden="true"></span>
+    密码加盐哈希保存 · 登录身份由服务器校验
+  </footer>
 </main>
 
-<script src="/static/js/login.js" defer></script>
+<script src="/static/js/login.js?v=20261215-1" defer></script>
 </body>
 </html>

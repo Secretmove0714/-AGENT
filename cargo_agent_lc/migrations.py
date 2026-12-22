@@ -322,6 +322,60 @@ PG_MIGRATIONS: tuple[tuple[int, str, tuple[str, ...]], ...] = (
             "CREATE INDEX IF NOT EXISTS idx_audit_events_order ON audit_events (order_no)",
         ),
     ),
+    (
+        5,
+        "collaborative_ticket_decisions",
+        (
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS version integer NOT NULL DEFAULT 1",
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS updated_at text",
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS decided_by_id text",
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS decision_comment text",
+        ),
+    ),
+    (
+        6,
+        "designated_ticket_approvers",
+        (
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS assignment_mode text NOT NULL DEFAULT 'any'",
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS assigned_approver_id text",
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS assigned_approver_name text",
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS assigned_at text",
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS assigned_by_id text",
+            "ALTER TABLE approvals ADD COLUMN IF NOT EXISTS reassignment_reason text",
+            "CREATE INDEX IF NOT EXISTS idx_approvals_assigned "
+            "ON approvals (assigned_approver_id, status)",
+        ),
+    ),
+    (
+        7,
+        "inventory_audit_outbox",
+        (
+            "CREATE TABLE IF NOT EXISTS inventory_audit_outbox ("
+            " order_no text PRIMARY KEY, events jsonb NOT NULL, created_at timestamptz DEFAULT now())",
+            "CREATE INDEX IF NOT EXISTS idx_moves_order_key ON moves(order_no, idem_key)",
+            "CREATE INDEX IF NOT EXISTS idx_approval_status_time "
+            "ON approvals(status, created_at DESC, ticket_id DESC)",
+        ),
+    ),
+    (
+        8,
+        "signed_stocktake_deltas",
+        (
+            "ALTER TABLE orders ADD COLUMN IF NOT EXISTS adjustment integer",
+            "CREATE INDEX IF NOT EXISTS idx_orders_sku_created ON orders(sku, created_at)",
+        ),
+    ),
+    (
+        9,
+        "decision_tasks_and_receipt_archive",
+        (
+            "CREATE TABLE IF NOT EXISTS workflow_state (key text PRIMARY KEY, data jsonb NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS receipt_archive (idem_key text PRIMARY KEY, payload jsonb NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS idx_approval_time_id ON approvals(created_at DESC, ticket_id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_completed_orders_ts ON idem_cache(ts) "
+            "WHERE status='completed' AND order_no IS NOT NULL",
+        ),
+    ),
 )
 
 

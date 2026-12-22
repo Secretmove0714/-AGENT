@@ -32,7 +32,12 @@ if __package__ in (None, ""):
 
 from . import config
 from .audit import AuditLog
-from .authorization import required_warehouses, warehouse_allowed
+from .authorization import (
+    ApproverAssignmentError,
+    prepare_ticket_assignment,
+    required_warehouses,
+    warehouse_allowed,
+)
 from .budget import BudgetExceeded, RequestBudget
 from .knowledge import KnowledgeBase
 from .memory import Session, SessionMemory
@@ -277,7 +282,8 @@ class RiskControlAgent:
 
     def approve(self, proposal: ActionProposal, session: Session,
                 *, raw: str = "",
-                allowed_warehouses: tuple[str, ...] | None | object = _SCOPE_UNSET
+                allowed_warehouses: tuple[str, ...] | None | object = _SCOPE_UNSET,
+                requested_approver: dict | None = None,
                 ) -> tuple[RiskDecision, ApprovedProposal | None]:
         parsed = ParsedIntent(intent=proposal.intent, slots=dict(proposal.slots))
         scope = (
@@ -298,19 +304,44 @@ class RiskControlAgent:
         )
 
         if decision.decision is Decision.NEED_APPROVAL:
-            ticket_id = self.store.create_ticket({
-                "intent": proposal.intent.value,
-                "slots": dict(proposal.slots),
-                "role": proposal.role,
-                "operator": proposal.operator,
-                "session_id": proposal.session_id,
-                "reasons": decision.reasons,
-                "tool": TOOL_BY_INTENT[proposal.intent],
-                "raw": raw,
-                "trace_id": proposal.trace_id,
-                "proposal_id": proposal.proposal_id,
-                "requested_by_agent": proposal.agent,
-            })
+            try:
+                assignment = prepare_ticket_assignment(
+                    requested_approver,
+                    proposal.intent,
+                    proposal.slots,
+                )
+            except ApproverAssignmentError as exc:
+                self.audit.write(
+                    "approval_assignee_rejected",
+                    critical=True,
+                    session=proposal.session_id,
+                    trace_id=proposal.trace_id,
+                    proposal_id=proposal.proposal_id,
+                    operator=proposal.operator,
+                    reason=str(exc),
+                )
+                decision = RiskDecision(
+                    decision=Decision.FORBIDDEN,
+                    reasons=[str(exc)],
+                    checks=decision.checks,
+                )
+                return decision, None
+            ticket_id = self.store.create_ticket(
+                {
+                    "intent": proposal.intent.value,
+                    "slots": dict(proposal.slots),
+                    "role": proposal.role,
+                    "operator": proposal.operator,
+                    "session_id": proposal.session_id,
+                    "reasons": decision.reasons,
+                    "tool": TOOL_BY_INTENT[proposal.intent],
+                    "raw": raw,
+                    "trace_id": proposal.trace_id,
+                    "proposal_id": proposal.proposal_id,
+                    "requested_by_agent": proposal.agent,
+                },
+                assignment=assignment,
+            )
             decision.ticket_id = ticket_id
             session.pending_ticket = ticket_id
             self.audit.write(
@@ -323,6 +354,17 @@ class RiskControlAgent:
                 reasons=decision.reasons,
                 warehouses=warehouses,
             )
+            if assignment["assignment_mode"] == "designated":
+                self.audit.write(
+                    "approval_assignee_selected",
+                    critical=True,
+                    session=proposal.session_id,
+                    ticket=ticket_id,
+                    operator=proposal.operator,
+                    assigned_approver_id=assignment["assigned_approver_id"],
+                    assigned_approver_name=assignment["assigned_approver_name"],
+                    warehouses=warehouses,
+                )
 
         if decision.decision is Decision.ALLOW:
             return decision, ApprovedProposal(proposal=proposal, decision=decision)
@@ -461,7 +503,18 @@ class MultiAgentOrchestrator:
             raw=text,
         )
 
-    def run_proposal(self, proposal: ActionProposal, session: Session,
+    def run_proposal(self, proposal, session, ctx, invoke, *args, **kwargs):
+        from .services.duplicates import run_checked
+
+        def execute():
+            return self._dispatch_proposal(proposal, session, ctx, invoke, *args, **kwargs)
+
+        blocked = run_checked(ctx, proposal, execute, kwargs.get("raw", ""))
+        if isinstance(blocked, dict):
+            return MultiAgentOutcome(blocked, "multi_rule", [], [proposal.agent])
+        return blocked
+
+    def _dispatch_proposal(self, proposal: ActionProposal, session: Session,
                      ctx: ToolContext, invoke: ToolInvoker,
                      trace: TraceRecorder | None = None, *,
                      path_source: str = "multi_rule",
@@ -474,6 +527,7 @@ class MultiAgentOrchestrator:
         decision, approved = self.risk_agent.approve(
             proposal, session, raw=raw,
             allowed_warehouses=ctx.warehouses,
+            requested_approver=ctx.requested_approver,
         )
         agents.append("risk_control_agent")
         trace.add("risk_control_agent", "decision", decision.decision.value,
@@ -504,6 +558,15 @@ class MultiAgentOrchestrator:
                 "ticket_id": decision.ticket_id,
                 "reasons": decision.reasons,
                 "risk": decision.as_dict(),
+                "assignment_mode": (
+                    "designated" if ctx.requested_approver else "any"
+                ),
+                "assigned_approver_id": (
+                    ctx.requested_approver or {}
+                ).get("user_id"),
+                "assigned_approver_name": (
+                    ctx.requested_approver or {}
+                ).get("nickname"),
                 "trace_id": trace.trace_id,
             }
             return MultiAgentOutcome(payload, path_source, trace.events, agents)

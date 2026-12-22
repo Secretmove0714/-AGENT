@@ -11,8 +11,17 @@ AVATAR_DATA_URL_MAX_LENGTH = 3_000_000
 class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    repeat_of: str | None = Field(default=None, min_length=32, max_length=64)
+    repeat_reason: str | None = Field(default=None, max_length=300)
+    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,80}$")
     text: str = Field(min_length=1, max_length=500, description="用户自然语言指令")
     session_id: str = Field(default="default", min_length=1, max_length=128)
+    approver_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="可选：指定一名合格主管审批本次超权限操作",
+    )
 
 
 class ChatResponse(BaseModel):
@@ -32,6 +41,9 @@ class ChatResponse(BaseModel):
     results: list[dict[str, Any]] = Field(default_factory=list)
     verify: dict[str, Any] | None = None
     ticket_id: str | None = None
+    assignment_mode: str | None = None
+    assigned_approver_id: str | None = None
+    assigned_approver_name: str | None = None
     replayed: bool = False
     budget: dict[str, Any] | None = None
 
@@ -40,12 +52,24 @@ class ApproveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ticket_id: str = Field(min_length=1, max_length=64)
+    comment: str | None = Field(default=None, max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 class RejectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     ticket_id: str = Field(min_length=1, max_length=64)
+    comment: str | None = Field(default=None, max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class AssignApproverRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    approver_id: str = Field(min_length=1, max_length=64)
+    expected_version: int | None = Field(default=None, ge=1)
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class LoginRequest(BaseModel):

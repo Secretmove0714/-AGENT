@@ -39,10 +39,162 @@ class TestPgStore(unittest.IsolatedAsyncioTestCase):
         # 每个用例从干净种子开始（含主数据，_seed_if_empty 会全部重建）
         with self.store.pool.connection() as conn:
             conn.execute("TRUNCATE sku_catalog, stock_lines, orders, moves,"
-                         " approvals, idem_cache, seq_counters, sessions,"
+                         " approvals, idem_cache, receipt_archive, workflow_state, inventory_audit_outbox, seq_counters, sessions,"
                          " audit_events, users, revoked_sessions,"
                          " approval_invites, rate_limit_events")
         self.store._seed_if_empty(seed=True)
+
+    def test_inventory_rollback_and_parallel_retry(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from cargo_agent_lc import CargoAgentLC
+        from cargo_agent_lc.request_identity import request_key
+
+        agent = CargoAgentLC(store=self.store, model=None, audit_path=None)
+        text = "从A仓调60箱牛奶到B仓"
+        with patch.object(self.store, "idem_complete", return_value=False):
+            self.assertEqual(agent.handle(text)["status"], "error")
+        self.assertEqual(self.store.total("SKU-1001", "WH-A"), 820)
+        self.assertFalse(self.store.pending_audits())
+
+        def run(i):
+            token = request_key.set("req/pg/retry")
+            try:
+                return agent.handle(text, str(i))["status"]
+            finally:
+                request_key.reset(token)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            statuses = list(pool.map(run, range(20)))
+        self.assertEqual(statuses.count("ok"), 1)
+        self.assertEqual(self.store.total("SKU-1001", "WH-A"), 760)
+        receipt = self.store.idem_get("req/pg/retry")
+        self.assertTrue(self.store.verify_receipt("req/pg/retry", receipt["payload"]["data"]))
+        from datetime import date
+        from cargo_agent_lc.services.planning import daily_report
+        report = daily_report(self.store, "SKU-1001", "WH-A", date.today().isoformat())
+        self.assertEqual((report["opening"], report["closing"]), (820, 760))
+
+    def test_approval_receipt_and_stocktake_reporting(self):
+        from cargo_agent_lc import CargoAgentLC
+        from cargo_agent_lc.services.planning import daily_report
+        from datetime import date
+
+        agent = CargoAgentLC(store=self.store, model=None, audit_path=None)
+        ticket = agent.handle("从A仓调600箱牛奶到B仓")["ticket_id"]
+        self.assertEqual(agent.approve(ticket, "主管", "supervisor")["status"], "ok")
+        self.assertEqual(self.store.get_ticket(ticket)["status"], "approved")
+        key = "ticket/" + ticket
+        self.assertTrue(self.store.verify_receipt(key, self.store.idem_get(key)["payload"]["data"]))
+        self.store.apply_stocktake(sku="SKU-1001", warehouse="WH-A", counted_qty=210,
+                                   operator="a", idem_key="count")
+        report = daily_report(self.store, "SKU-1001", "WH-A", date.today().isoformat())
+        self.assertEqual((report["opening"], report["closing"], report["adjustment"]), (820, 210, -10))
+
+    def test_draft_consumed_only_once(self):
+        from cargo_agent_lc import CargoAgentLC
+        agent = CargoAgentLC(store=self.store, model=None, audit_path=None)
+        agent.handle("预览从A仓调60箱牛奶到B仓")
+        session = agent.memory.get("default")
+        code = session.draft["code"]
+        self.assertEqual(agent.handle("确认执行 " + code)["status"], "ok")
+        self.assertFalse(self.store.consume_draft(session, code))
+
+    def test_incremental_session_conflict(self):
+        from cargo_agent_lc.memory import SessionMemory
+        from cargo_agent_lc.pg_store import PgStore
+        other = PgStore(DSN, seed=False)
+        try:
+            a, b = SessionMemory(), SessionMemory()
+            self.store.attach_memory(a)
+            other.attach_memory(b)
+            x, y = a.get("same"), b.get("same")
+            x.touch("a", "first", "query_stock")
+            y.touch("b", "second", "query_stock")
+            self.assertTrue(self.store.autosave(x))
+            self.assertFalse(other.autosave(y))
+            self.assertEqual(b.get("same").history[0]["user"], "a")
+            for i in range(100):
+                db, mem = (self.store, a) if i % 2 else (other, b)
+                session = mem.get(str(i))
+                session.touch(str(i), "ok", "query_stock")
+                self.assertTrue(db.autosave(session))
+            with self.store.pool.connection() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 101)
+        finally:
+            other.close()
+
+    def test_pg_archive_timeout_is_review_only(self):
+        from psycopg.errors import QueryCanceled
+        from cargo_agent_lc.auth import Identity
+        from cargo_agent_lc.routers.workbench import _receipt
+        user = Identity("supervisor", 0, 9999999999, user_id="sup")
+        with patch.object(self.store, "get_ticket", return_value=None), patch.object(
+                self.store.pool, "connection", side_effect=QueryCanceled()):
+            result = _receipt(self.store, "req/sup/archived", user)
+        self.assertEqual(result["status"], "review")
+        self.assertEqual(self.store.total("SKU-1001","WH-A"), 820)
+
+    def test_pg_task_recovery(self):
+        from datetime import date, datetime, timezone
+        from cargo_agent_lc import CargoAgentLC
+        from cargo_agent_lc.auth import Identity
+        from cargo_agent_lc.services import decisions as plan
+        from cargo_agent_lc.routers.decisions import confirm, Version
+        from types import SimpleNamespace
+        agent = CargoAgentLC(store=self.store, model=None, audit_path=None)
+        user = Identity("supervisor", 0, 9999999999, user_id="sup", warehouses=("WH-A", "WH-B"))
+        rows = [dict(system="wms", line=wh+kind, kind=kind, warehouse=wh, sku="SKU-1001",
+                     day=date.today(), collected=datetime.now(timezone.utc), unit="箱",
+                     qty=qty if kind=="sale" else 0)
+                for wh,qty in [("WH-A",360),("WH-B",3000)] for kind in ("sale","transit")]
+        q = plan.PlanRequest(batch="M2409", sku="SKU-1001", unit="箱", source="WH-A",
+                             safety=20, reason="pg", feed=rows,
+                             targets=[dict(warehouse="WH-B",gap=30,capacity=25,days=1)])
+        task = plan.plan(agent,user,q)
+        plan.select(task,plan.Confirm(version=1,selected={"WH-B":25}),agent,user)
+        key = "task/"+task["id"]
+        self.store.update_workflow(key,lambda obj:obj.update(task))
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(agent=agent)))
+        with patch("cargo_agent_lc.routers.decisions.validate_action"):
+            confirm(task["id"],Version(version=1),request,user)
+        self.assertEqual(self.store.total("SKU-1001","WH-A"),795)
+        self.store.archive_receipts(time.time()+1)
+        restored = plan.reconcile(self.store,self.store.workflow(key))
+        self.assertEqual(plan.report(restored)["report"]["posted"],25)
+
+    def test_sql_inbox_and_archived_receipt(self):
+        from cargo_agent_lc import CargoAgentLC
+        from cargo_agent_lc.auth import Identity
+        from cargo_agent_lc.services.approval_inbox_service import approval_inbox_payload
+        from cargo_agent_lc.request_identity import request_key
+        agent = CargoAgentLC(store=self.store, model=None, audit_path=None)
+        user = Identity("supervisor", 0, 9999999999, user_id="sup", warehouses=("WH-A", "WH-B"))
+        with self.store.pool.connection() as conn:
+            conn.execute("""
+                INSERT INTO approvals (ticket_id,status,created_at,payload)
+                SELECT 'V'||i, CASE WHEN i=1 THEN 'pending' ELSE 'approved' END, '2026-01-01',
+                    jsonb_build_object('intent','transfer','operator','alice',
+                      'slots',jsonb_build_object('from_wh','WH-A','to_wh',
+                        CASE WHEN i=3 THEN 'WH-C' ELSE 'WH-B' END,'sku','SKU-1001'))
+                FROM generate_series(1,100000) i
+            """)
+        result = approval_inbox_payload(agent, user, warehouse="WH-A", q="牛奶")
+        self.assertEqual(result["summary"]["approved"], 99998)
+        self.assertEqual(result["items"][0]["ticket_id"], "V1")
+        self.assertEqual(result["total"], 1)
+        first = approval_inbox_payload(agent, user, scope="approved", page=1)
+        second = approval_inbox_payload(agent, user, scope="approved", page=2)
+        self.assertEqual(len({i["ticket_id"] for i in first["items"]+second["items"]}), 40)
+        key = "req/sup/archived"
+        token = request_key.set(key)
+        try:
+            self.assertEqual(agent.handle("从A仓调60箱牛奶到B仓")["status"], "ok")
+            order = self.store.idem_get(key)["order_no"]
+            self.assertEqual(self.store.archive_receipts(time.time()+10), 1)
+            self.assertEqual(agent.handle("从A仓调60箱牛奶到B仓")["status"], "replayed")
+            self.assertEqual(self.store.idem_get(key)["payload"]["order_no"], order)
+        finally:
+            request_key.reset(token)
 
     def tearDown(self):
         self.store.close()

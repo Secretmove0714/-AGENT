@@ -243,6 +243,9 @@ class KnowledgeBase:
                 if normalized_query and normalized_query in self._normalize(chunk.text):
                     score += 3.0
                 coverage = len(query_terms & set(chunk.terms)) / len(query_terms)
+                # A single common bigram in a long question is weak evidence.
+                if coverage < 0.2 and not (query_terms & title_terms):
+                    continue
                 score += coverage * 1.5
                 scored.append((score, chunk))
 
@@ -259,6 +262,7 @@ class KnowledgeBase:
                 "text": chunk.text.strip(),
                 "version": document.version if document else "1.0",
                 "owner": document.owner if document else "未指定",
+                "effective_from": document.effective_from if document else None,
                 "expires_at": document.expires_at if document else None,
                 "status": document.status if document else "active",
             })
@@ -490,7 +494,8 @@ class KnowledgeBase:
 
     @classmethod
     def _tokenize(cls, text: str) -> list[str]:
-        normalized = cls._normalize(text)
+        normalized = re.sub(r"(?<=[a-zA-Z])\s+(?=[a-zA-Z])", "/", text)
+        normalized = cls._normalize(normalized)
         tokens: list[str] = []
         for part in re.findall(r"[a-z0-9][a-z0-9_-]*|[\u4e00-\u9fff]+", normalized):
             if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", part):

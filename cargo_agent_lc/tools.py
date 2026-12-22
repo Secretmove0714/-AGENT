@@ -28,9 +28,16 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     __package__ = "cargo_agent_lc"
 
+from .request_identity import request_key, inventory_expectation
+
 from . import config
 from .audit import AuditLog
-from .authorization import required_warehouses, warehouse_allowed
+from .authorization import (
+    ApproverAssignmentError,
+    prepare_ticket_assignment,
+    required_warehouses,
+    warehouse_allowed,
+)
 from .budget import RequestBudget
 from .memory import SessionMemory
 from .models import Decision, Intent, ParsedIntent
@@ -63,6 +70,10 @@ class ToolContext:
     knowledge: Any = None
     warehouses: tuple[str, ...] | None = None
     budget: RequestBudget | None = None
+    requested_approver: dict | None = None
+    ticket_key: str = ""
+    ticket_version: int | None = None
+    expectation: dict | None = None
 
 
 # --------------------------------------------------------------------- 工具函数
@@ -115,10 +126,16 @@ def _forbidden_payload(
 
 
 # --------------------------------------------------------------------- 写入咽喉
+def deliver_audit(store, audit, order, events):
+    for kind, fields in events:
+        audit.write(kind, critical=True, **fields)
+    store.acknowledge_audit(order)
+
+
 def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
                    params: dict, execute: Callable[[], dict]) -> str:
     fp = fingerprint(intent.value, params)
-    key = f"{ctx.session_id}:{fp}"
+    key = ctx.ticket_key or request_key.get() or f"{ctx.session_id}:{fp}"
     session = ctx.memory.get(ctx.session_id)
     event_warehouses = list(required_warehouses(intent, params))
 
@@ -130,6 +147,13 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
         config.IDEM_PROCESSING_LEASE_SECONDS,
     )
     if claim == "replayed" and cached:
+        prior = cached["payload"]
+        if not prior or "intent" not in prior or "slots" not in prior:
+            return _json({"tool": tool_name, "status": "review", "intent": intent.value,
+                          "slots": params, "message": "原回执不可用，请核对原单，勿重复提交"})
+        if fingerprint(prior["intent"], prior["slots"]) != fp:
+            return _json({"tool": tool_name, "status": "blocked",
+                          "reasons": ["该请求号已用于其他参数，请查看原单"]})
         ctx.audit.write("idempotent_replay", session=ctx.session_id,
                         operator=ctx.operator, operator_id=ctx.operator_id,
                         role=ctx.role, tool=tool_name,
@@ -181,12 +205,37 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
                       "status": "blocked", "reasons": decision.reasons, "risk": risk})
     if decision.decision is Decision.NEED_APPROVAL:
-        ticket_id = ctx.store.create_ticket({
-            "intent": intent.value, "slots": dict(params), "role": ctx.role,
-            "operator": ctx.operator, "operator_id": ctx.operator_id,
-            "session_id": ctx.session_id,
-            "reasons": decision.reasons, "tool": tool_name,
-        })
+        try:
+            assignment = prepare_ticket_assignment(
+                ctx.requested_approver, intent, params
+            )
+        except ApproverAssignmentError as exc:
+            ctx.store.idem_fail(key, owner, "approver_ineligible")
+            ctx.audit.write(
+                "approval_assignee_rejected",
+                critical=True,
+                operator=ctx.operator,
+                operator_id=ctx.operator_id,
+                role=ctx.role,
+                reason=str(exc),
+            )
+            return _json({
+                "tool": tool_name,
+                "intent": intent.value,
+                "slots": params,
+                "status": "forbidden",
+                "reply": str(exc),
+                "reasons": [str(exc)],
+            })
+        ticket_id = ctx.store.create_ticket(
+            {
+                "intent": intent.value, "slots": dict(params), "role": ctx.role,
+                "operator": ctx.operator, "operator_id": ctx.operator_id,
+                "session_id": ctx.session_id,
+                "reasons": decision.reasons, "tool": tool_name,
+            },
+            assignment=assignment,
+        )
         session.pending_ticket = ticket_id
         try:
             ctx.audit.write("approval_required", session=ctx.session_id, ticket=ticket_id,
@@ -198,10 +247,23 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
         except Exception:
             ctx.store.idem_fail(key, owner, "audit_unavailable")
             raise
+        if assignment["assignment_mode"] == "designated":
+            ctx.audit.write(
+                "approval_assignee_selected",
+                critical=True,
+                session=ctx.session_id,
+                ticket=ticket_id,
+                operator=ctx.operator,
+                operator_id=ctx.operator_id,
+                assigned_approver_id=assignment["assigned_approver_id"],
+                assigned_approver_name=assignment["assigned_approver_name"],
+                warehouses=event_warehouses,
+            )
         ctx.store.idem_fail(key, owner, "need_approval")
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
                       "status": "need_approval", "ticket_id": ticket_id,
-                      "reasons": decision.reasons, "risk": risk})
+                      "reasons": decision.reasons, "risk": risk,
+                      **assignment})
 
     # 关键写入意图先落审计，再执行库存变动；若主/回退审计都不可用，
     # AuditWriteError 会阻断写入，避免业务成功但完全无记录。
@@ -223,7 +285,31 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
         ctx.store.idem_fail(key, owner, "audit_unavailable")
         raise
     try:
-        data = execute()
+        with ctx.store.inventory_transaction(key, owner, params["sku"], ctx.ticket_version):
+            expected = ctx.expectation or inventory_expectation.get()
+            if expected:
+                from .services.decisions import validate_snapshot
+                validate_snapshot(ctx.store, params, expected)
+            data = execute()
+            verify = ctx.gate.verify_write(intent, params, data)
+            if not verify["passed"]:
+                raise ValueError("库存校验未通过，已回滚")
+            warnings = [c.detail for c in decision.checks if not c.passed and c.level == "warn"]
+            payload = {"tool": tool_name, "intent": intent.value, "slots": params,
+                       "status": "done", "data": data, "verify": verify,
+                       "warnings": warnings, "order_no": data["order_no"], "risk": risk}
+            common = dict(session=ctx.session_id, operator=ctx.operator,
+                          operator_id=ctx.operator_id, role=ctx.role, tool=tool_name,
+                          order=data["order_no"], request_key=key, warehouses=event_warehouses)
+            events = [
+                ["verify", dict(common, passed=True, checks=verify["checks"], event_id=uuid.uuid4().hex)],
+                ["tool_call", dict(common, status="done", event_id=uuid.uuid4().hex)],
+            ]
+            ctx.store.enqueue_audit(data["order_no"], events)
+            if not ctx.store.idem_complete(
+                key, owner, {"order_no": data["order_no"], "payload": payload}, time.time()
+            ):
+                raise ValueError("请求归属已变化，本次写入已撤销")
     except InsufficientStock as exc:
         ctx.store.idem_fail(key, owner, str(exc))
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
@@ -232,50 +318,16 @@ def _guarded_write(ctx: ToolContext, *, tool_name: str, intent: Intent,
         ctx.store.idem_fail(key, owner, f"参数不合法：{exc}")
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
                       "status": "error", "message": f"参数不合法：{exc}"})
-    except Exception as exc:  # 兜底：任何异常都不允许让 agent 图直接崩掉
-        ctx.store.idem_fail(key, owner, f"{type(exc).__name__}: {exc}")
+    except Exception:
+        # A connection failure during commit leaves the outcome unknown.
         return _json({"tool": tool_name, "intent": intent.value, "slots": params,
-                      "status": "error", "message": f"系统异常：{type(exc).__name__}: {exc}"})
+                      "status": "review", "message": "提交结果待核对，请查询原单，勿重复提交"})
 
-    verify = ctx.gate.verify_write(intent, params, data)
-    ctx.audit.write("verify", session=ctx.session_id, operator=ctx.operator,
-                    operator_id=ctx.operator_id, role=ctx.role, tool=tool_name,
-                    critical=True, passed=verify["passed"], checks=verify["checks"],
-                    warehouses=event_warehouses)
-    ctx.audit.write("tool_call", session=ctx.session_id, operator=ctx.operator,
-                    operator_id=ctx.operator_id, role=ctx.role,
-                    critical=True, tool=tool_name, order=data.get("order_no"),
-                    warehouses=event_warehouses, status="done")
-    warnings = [c.detail for c in decision.checks if not c.passed and c.level == "warn"]
-    payload = {"tool": tool_name, "intent": intent.value, "slots": params,
-               "status": "done", "data": data, "verify": verify,
-               "warnings": warnings, "order_no": data.get("order_no"), "risk": risk}
-    completed = ctx.store.idem_complete(
-        key,
-        owner,
-        {"order_no": data.get("order_no"), "payload": payload},
-        time.time(),
-    )
-    if not completed:
-        ctx.audit.write(
-            "idempotency_owner_lost",
-            critical=True,
-            session=ctx.session_id,
-            operator=ctx.operator,
-            operator_id=ctx.operator_id,
-            role=ctx.role,
-            tool=tool_name,
-            order=data.get("order_no"),
-            fingerprint=fp,
-        )
-        return _json({
-            "tool": tool_name,
-            "intent": intent.value,
-            "slots": params,
-            "status": "error",
-            "message": "库存已经写入，但幂等结果确认失败，请立即核查该单据",
-            "order_no": data.get("order_no"),
-        })
+    try:
+        deliver_audit(ctx.store, ctx.audit, data["order_no"], events)
+    except Exception:
+        return _json({**payload, "status": "review",
+                      "message": f"单据 {data['order_no']} 已入账，审计待核对，请勿重复提交"})
     ctx.memory.mark_fingerprint(session, fp)
     return _json(payload)
 
@@ -421,7 +473,7 @@ def build_tools(ctx: ToolContext) -> list[StructuredTool]:
             execute=lambda: store.apply_transfer(
                 sku=params["sku"], from_wh=params["from_wh"], to_wh=params["to_wh"],
                 qty=params["qty"], batch=params["batch"],
-                operator=ctx.operator, idem_key=ctx.session_id),
+                operator=ctx.operator, idem_key=ctx.ticket_key or request_key.get() or ctx.session_id),
         )
 
     @tool("create_outbound", description="创建出库单。写操作：自动过风险闸门、幂等去重、FEFO 选批次、回读校验。",
@@ -438,7 +490,7 @@ def build_tools(ctx: ToolContext) -> list[StructuredTool]:
             ctx, tool_name="create_outbound", intent=Intent.OUTBOUND, params=params,
             execute=lambda: store.apply_outbound(
                 sku=params["sku"], warehouse=params["warehouse"], qty=params["qty"],
-                batch=params["batch"], operator=ctx.operator, idem_key=ctx.session_id),
+                batch=params["batch"], operator=ctx.operator, idem_key=ctx.ticket_key or request_key.get() or ctx.session_id),
         )
 
     @tool("create_inbound", description="创建入库单。写操作：自动过风险闸门与幂等去重。",
@@ -456,7 +508,7 @@ def build_tools(ctx: ToolContext) -> list[StructuredTool]:
             execute=lambda: store.apply_inbound(
                 sku=params["sku"], warehouse=params["warehouse"], qty=params["qty"],
                 batch=params["batch"], exp_days=params["exp_days"],
-                operator=ctx.operator, idem_key=ctx.session_id),
+                operator=ctx.operator, idem_key=ctx.ticket_key or request_key.get() or ctx.session_id),
         )
 
     @tool("run_stocktake", description="盘点。不传实盘数量则输出账面清单；传了则生成盘盈亏并调账。",
@@ -495,7 +547,7 @@ def build_tools(ctx: ToolContext) -> list[StructuredTool]:
                                       "counted_qty": counted},
                               execute=lambda: store.apply_stocktake(
                                   warehouse=wh, sku=sku_code, counted_qty=counted,
-                                  operator=ctx.operator, idem_key=ctx.session_id))
+                                  operator=ctx.operator, idem_key=ctx.ticket_key or request_key.get() or ctx.session_id))
 
     return [query_stock, stock_alert, create_transfer, create_outbound,
             create_inbound, run_stocktake]

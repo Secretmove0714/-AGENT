@@ -11,17 +11,18 @@
    原子自增，多进程部署也不会发出重复单据号。
 4. 商品主数据（catalog）启动时从 sku_catalog 表加载进内存——它是低频变更的
    读密集数据，没有理由每次 find_sku 都查库。
-5. 会话历史：SessionMemory 仍在进程内，但通过 autosave() 定期 dump 到
-   sessions 表，重启后 attach_memory() 恢复——与 JSON 快照版行为一致。
+5. 按会话读取历史，按轮次增量更新。
 """
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import time
-import uuid
 from datetime import date, datetime, timedelta
 
-from psycopg_pool import ConnectionPool
+from psycopg.errors import QueryCanceled
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 # 允许直接运行本文件（在 IDE 里 Run 这个 .py）：补上包上下文，否则下面的相对导入会抛
 # ImportError: attempted relative import with no known parent package
@@ -31,6 +32,8 @@ if __package__ in (None, ""):
 
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     __package__ = "cargo_agent_lc"
+
+from .request_identity import approval_id, inventory_expectation
 
 from .config import (
     IDEM_MAX_ENTRIES,
@@ -48,6 +51,7 @@ class PgStore:
     """PostgreSQL 版库存台账。与内存版 Store 公开接口完全一致。"""
 
     def __init__(self, dsn: str, seed: bool = True, pool_min: int = 1, pool_max: int = 8):
+        self._active = ContextVar("inventory_connection", default=None)
         self.pool = ConnectionPool(dsn, min_size=pool_min, max_size=pool_max,
                                    name="cargo-pg", open=True, kwargs={"autocommit": True})
         self.catalog: dict[str, SkuInfo] = {}
@@ -102,22 +106,42 @@ class PgStore:
     # ------------------------------------------------------------------ 会话历史（随库持久化）
     def attach_memory(self, memory: SessionMemory) -> None:
         self.session_memory = memory
+        memory.loader = self.load_session
+
+    def load_session(self, session_id):
         with self.pool.connection() as conn:
-            rows = conn.execute("SELECT data FROM sessions").fetchall()
-        memory.restore([r[0] for r in rows])
+            row = conn.execute("SELECT data FROM sessions WHERE session_id=%s",
+                               (session_id,)).fetchone()
+        return row[0] if row else None
 
-    def autosave(self) -> None:
+    def consume_draft(self, session, code):
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "UPDATE sessions SET data=data - 'draft' WHERE session_id=%s"
+                " AND data->'draft'->>'code'=%s AND (data->>'turns')::int=%s RETURNING session_id",
+                (session.session_id, code, session.turns),
+            ).fetchone()
+        session.draft = None
+        return bool(row)
+
+    def autosave(self, session=None):
         if not self.session_memory:
-            return
-        items = self.session_memory.dump()
+            return True
+        items = self.session_memory.dump(session)
         with self.pool.connection() as conn, conn.transaction():
-            conn.execute("DELETE FROM sessions")
             for item in items:
-                conn.execute("INSERT INTO sessions (session_id, data) VALUES (%s,%s)"
-                             " ON CONFLICT (session_id) DO UPDATE SET data = EXCLUDED.data",
-                             (item["session_id"], json.dumps(item, ensure_ascii=False)))
+                row = conn.execute(
+                    "INSERT INTO sessions (session_id, data) VALUES (%s,%s)"
+                    " ON CONFLICT (session_id) DO UPDATE SET data = EXCLUDED.data"
+                    " WHERE COALESCE((sessions.data->>'turns')::int,0) < %s"
+                    " RETURNING session_id",
+                    (item["session_id"], json.dumps(item, ensure_ascii=False), item["turns"]),
+                ).fetchone()
+                if not row and session is not None:
+                    self.session_memory.reset(session.session_id)
+                    return False
+        return True
 
-    # ------------------------------------------------------------------ 基础查询
     @staticmethod
     def _total_on(conn, sku: str, warehouse: str) -> int:
         """事务内版本：必须用同一个连接读，才能看到本事务的未提交变更。"""
@@ -169,7 +193,7 @@ class PgStore:
                  " WHERE (%s::text IS NULL OR sku = %s)"
                  " AND (%s::text IS NULL OR warehouse = %s)"
                  " ORDER BY sku, warehouse, exp_date NULLS LAST")
-        with self.pool.connection() as conn:
+        with self._write_connection() as conn:
             rows = conn.execute(query, (sku, sku, warehouse, warehouse)).fetchall()
         return [StockLine(sku=r[0], warehouse=r[1], batch=r[2], qty=r[3],
                           prod_date=r[4], exp_date=r[5]) for r in rows]
@@ -251,9 +275,53 @@ class PgStore:
              json.dumps([{"batch": b, "qty": q} for b, q in allocation], ensure_ascii=False),
              operator, datetime.now().isoformat(timespec="seconds")))
 
+    def enqueue_audit(self, order, events):
+        self._active.get().execute(
+            "INSERT INTO inventory_audit_outbox(order_no,events) VALUES (%s,%s)",
+            (order, json.dumps(events, ensure_ascii=False)),
+        )
+
+    def pending_audits(self):
+        with self.pool.connection() as conn:
+            return conn.execute(
+                "SELECT order_no,events FROM inventory_audit_outbox ORDER BY created_at LIMIT 100"
+            ).fetchall()
+
+    def acknowledge_audit(self, order):
+        with self.pool.connection() as conn:
+            conn.execute("DELETE FROM inventory_audit_outbox WHERE order_no=%s", (order,))
+
+    def _write_connection(self):
+        conn = self._active.get()
+        return nullcontext(conn) if conn is not None else self.pool.connection()
+
+    @contextmanager
+    def inventory_transaction(self, key, owner, sku, ticket_version=None):
+        with self.pool.connection() as conn, conn.transaction():
+            row = conn.execute(
+                "SELECT owner FROM idem_cache WHERE idem_key=%s AND status='processing' FOR UPDATE",
+                (key,),
+            ).fetchone()
+            if not row or row[0] != owner:
+                raise ValueError("请求已被重新认领")
+            if ticket_version is not None:
+                ticket = conn.execute(
+                    "SELECT status,version FROM approvals WHERE ticket_id=%s FOR UPDATE",
+                    (key.removeprefix("ticket/"),),
+                ).fetchone()
+                if ticket != ("processing", ticket_version):
+                    raise ValueError("工单已更新，请刷新")
+            # Serialize totals for both warehouses, including batches not created yet.
+            conn.execute("SELECT pg_advisory_xact_lock(4711, hashtext(%s))", (sku,))
+            token = self._active.set(conn)
+            try:
+                yield
+            finally:
+                self._active.reset(token)
+
     def apply_transfer(self, *, sku: str, from_wh: str, to_wh: str, qty: int,
                        operator: str, idem_key: str, batch: str | None = None) -> dict:
-        with self.pool.connection() as conn, conn.transaction():
+        with self._write_connection() as conn, conn.transaction():
             from_before = self._total_on(conn, sku, from_wh)
             to_before = self._total_on(conn, sku, to_wh)
             plan = self._allocate_and_deduct(conn, sku=sku, warehouse=from_wh,
@@ -282,7 +350,7 @@ class PgStore:
 
     def apply_outbound(self, *, sku: str, warehouse: str, qty: int, operator: str,
                        idem_key: str, batch: str | None = None) -> dict:
-        with self.pool.connection() as conn, conn.transaction():
+        with self._write_connection() as conn, conn.transaction():
             before = self._total_on(conn, sku, warehouse)
             plan = self._allocate_and_deduct(conn, sku=sku, warehouse=warehouse,
                                              qty=qty, batch=batch, out_kind="outbound")
@@ -304,7 +372,7 @@ class PgStore:
     def apply_inbound(self, *, sku: str, warehouse: str, qty: int, operator: str,
                       idem_key: str, batch: str | None = None, exp_days: int = 180) -> dict:
         today = date.today()
-        with self.pool.connection() as conn, conn.transaction():
+        with self._write_connection() as conn, conn.transaction():
             batch = batch or f"IN{today:%y%m%d}{self._next_seq(conn) % 100:02d}"
             before = self._total_on(conn, sku, warehouse)
             self._upsert_in(conn, sku=sku, warehouse=warehouse, batch=batch,
@@ -326,7 +394,7 @@ class PgStore:
 
     def apply_stocktake(self, *, warehouse: str, sku: str, counted_qty: int,
                         operator: str, idem_key: str) -> dict:
-        with self.pool.connection() as conn, conn.transaction():
+        with self._write_connection() as conn, conn.transaction():
             book = self._total_on(conn, sku, warehouse)
             diff = counted_qty - book
             order_no = self._order_no_on(conn, "ST")
@@ -355,6 +423,7 @@ class PgStore:
             self._insert_order(conn, order_no=order_no, kind="stocktake", sku=sku,
                                from_wh=warehouse, to_wh=warehouse, qty=abs(diff),
                                allocation=[], operator=operator)
+            conn.execute("UPDATE orders SET adjustment=%s WHERE order_no=%s", (diff, order_no))
             return {"order_no": order_no, "kind": "stocktake", "sku": sku,
                     "from": warehouse, "to": warehouse, "qty": abs(diff),
                     "status": "done", "operator": operator,
@@ -363,11 +432,51 @@ class PgStore:
                     "after": self._total_on(conn, sku, warehouse)}
 
     # ------------------------------------------------------------------ 幂等 & 审批
-    def idem_get(self, key: str) -> dict | None:
+    def workflow(self, key):
         with self.pool.connection() as conn:
-            row = conn.execute("SELECT ts, order_no, payload, status, owner, lease_until"
-                               " FROM idem_cache"
-                               " WHERE idem_key=%s", (key,)).fetchone()
+            row = conn.execute("SELECT data FROM workflow_state WHERE key=%s", (key,)).fetchone()
+        return row[0] if row else {}
+
+    def update_workflow(self, key, change):
+        # Callbacks are pure state transitions. No remote calls under a row lock.
+        with self.pool.connection() as conn, conn.transaction():
+            conn.execute("INSERT INTO workflow_state VALUES (%s,'{}') ON CONFLICT DO NOTHING", (key,))
+            data = conn.execute("SELECT data FROM workflow_state WHERE key=%s FOR UPDATE",
+                                (key,)).fetchone()[0]
+            result = change(data)
+            conn.execute("UPDATE workflow_state SET data=%s WHERE key=%s",
+                         (json.dumps(data, ensure_ascii=False), key))
+            return result
+
+    def archive_receipts(self, cutoff):
+        with self.pool.connection() as conn, conn.transaction():
+            return conn.execute("""
+                WITH candidates AS (
+                    SELECT idem_key,payload FROM idem_cache c
+                    WHERE status='completed' AND order_no IS NOT NULL AND ts < %s
+                    AND NOT (payload ? 'archived')
+                    AND (left(idem_key,4)='req/' OR (left(idem_key,7)='ticket/' AND EXISTS
+                        (SELECT 1 FROM approvals a WHERE a.ticket_id=substr(c.idem_key,8)
+                         AND a.status='approved')))
+                    AND NOT EXISTS (SELECT 1 FROM inventory_audit_outbox o WHERE o.order_no=c.order_no)
+                    ORDER BY ts LIMIT 200 FOR UPDATE SKIP LOCKED
+                ), archived AS (
+                    INSERT INTO receipt_archive SELECT * FROM candidates RETURNING idem_key
+                )
+                UPDATE idem_cache SET payload='{"archived":true}' WHERE idem_key IN
+                (SELECT idem_key FROM archived)
+            """, (cutoff,)).rowcount
+
+    def idem_get(self, key: str) -> dict | None:
+        try:
+            with self.pool.connection() as conn:
+                row = conn.execute("SELECT ts, order_no, CASE WHEN payload ? 'archived' THEN"
+                                   " (SELECT a.payload FROM receipt_archive a WHERE a.idem_key=idem_cache.idem_key)"
+                                   " ELSE payload END, status, owner, lease_until"
+                                   " FROM idem_cache"
+                                   " WHERE idem_key=%s", (key,)).fetchone()
+        except (QueryCanceled, PoolTimeout) as exc:
+            raise TimeoutError("查询原单超时") from exc
         if not row:
             return None
         return {
@@ -396,6 +505,7 @@ class PgStore:
             conn.execute(
                 "DELETE FROM idem_cache WHERE idem_key IN ("
                 "  SELECT idem_key FROM idem_cache WHERE status='completed'"
+                " AND left(idem_key,4) <> 'req/' AND left(idem_key,7) <> 'ticket/'"
                 "  ORDER BY ts DESC OFFSET %s)",
                 (IDEM_MAX_ENTRIES,))
 
@@ -430,7 +540,11 @@ class PgStore:
                 return "claimed", None
             ts, order_no, payload, status, row_owner, lease_until, error = row
             if status == "completed":
-                if current - float(ts or 0.0) <= IDEM_WINDOW_SECONDS:
+                if payload.get("archived"):
+                    archived = conn.execute("SELECT payload FROM receipt_archive WHERE idem_key=%s",
+                                            (key,)).fetchone()
+                    payload = archived[0] if archived else None
+                if key.startswith(("req/", "ticket/")) or current - float(ts or 0.0) <= IDEM_WINDOW_SECONDS:
                     return "replayed", {
                         "ts": ts,
                         "order_no": order_no,
@@ -472,7 +586,7 @@ class PgStore:
         now: float | None = None,
     ) -> bool:
         current = time.time() if now is None else float(now)
-        with self.pool.connection() as conn, conn.transaction():
+        with self._write_connection() as conn, conn.transaction():
             row = conn.execute(
                 "UPDATE idem_cache SET ts=%s, order_no=%s, payload=%s,"
                 " status='completed', lease_until=NULL, updated_at=%s, error=NULL"
@@ -487,6 +601,7 @@ class PgStore:
             conn.execute(
                 "DELETE FROM idem_cache WHERE idem_key IN ("
                 " SELECT idem_key FROM idem_cache WHERE status='completed'"
+                " AND left(idem_key,4) <> 'req/' AND left(idem_key,7) <> 'ticket/'"
                 " ORDER BY ts DESC OFFSET %s)",
                 (IDEM_MAX_ENTRIES,),
             )
@@ -510,48 +625,205 @@ class PgStore:
             ).fetchone()
         return row is not None
 
-    def create_ticket(self, payload: dict) -> str:
-        ticket_id = f"AP{uuid.uuid4().hex[:8].upper()}"
+    def create_ticket(
+        self,
+        payload: dict,
+        *,
+        assignment: dict | None = None,
+    ) -> str:
+        payload = {**payload, "atomic_receipt": True, "expectation": inventory_expectation.get()}
+        assignment = assignment or {}
+        designated = assignment.get("assignment_mode") == "designated"
+        now = datetime.now().isoformat(timespec="seconds")
+        ticket_id = approval_id()
         with self.pool.connection() as conn:
             conn.execute(
-                "INSERT INTO approvals (ticket_id, status, created_at, payload)"
-                " VALUES (%s,'pending',%s,%s)",
-                (ticket_id, datetime.now().isoformat(timespec="seconds"),
-                 json.dumps(payload, ensure_ascii=False)))
+                "INSERT INTO approvals ("
+                " ticket_id, status, created_at, payload,"
+                " assignment_mode, assigned_approver_id, assigned_approver_name,"
+                " assigned_at, assigned_by_id"
+                ") VALUES (%s,'pending',%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (ticket_id) DO NOTHING",
+                (
+                    ticket_id,
+                    now,
+                    json.dumps(payload, ensure_ascii=False),
+                    "designated" if designated else "any",
+                    assignment.get("assigned_approver_id"),
+                    assignment.get("assigned_approver_name"),
+                    now if designated else None,
+                    assignment.get("assigned_by_id"),
+                ),
+            )
         return ticket_id
+
+    def reporting_snapshot(self, sku, warehouse, day):
+        with self.pool.connection() as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            total = self._total_on(conn, sku, warehouse)
+            rows = conn.execute(
+                "SELECT left(created_at,10), kind, from_wh, to_wh, qty, adjustment FROM orders"
+                " WHERE sku=%s AND created_at>=%s AND (from_wh=%s OR to_wh=%s)",
+                (sku, day, warehouse, warehouse),
+            ).fetchall()
+            return total, rows
+
+    def verify_receipt(self, key, data):
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "SELECT sku, kind, qty, from_wh, to_wh,"
+                " (SELECT COALESCE(SUM(qty),0) FROM moves WHERE order_no=%s AND idem_key=%s)"
+                " FROM orders WHERE order_no=%s",
+                (data["order_no"], key, data["order_no"]),
+            ).fetchone()
+        return row == (data["sku"], data["kind"], data["qty"],
+                       data.get("from"), data.get("to"), data["qty"])
 
     def get_ticket(self, ticket_id: str) -> dict | None:
         with self.pool.connection() as conn:
             row = conn.execute(
-                "SELECT ticket_id, status, created_at, payload, approver, closed_at"
+                "SELECT ticket_id, status, created_at, payload, approver, closed_at,"
+                " version, updated_at, decided_by_id, decision_comment,"
+                " assignment_mode, assigned_approver_id, assigned_approver_name,"
+                " assigned_at, assigned_by_id, reassignment_reason"
                 " FROM approvals WHERE ticket_id=%s", (ticket_id,)).fetchone()
         if not row:
             return None
         return {"ticket_id": row[0], "status": row[1], "created_at": row[2],
-                "payload": row[3], "approver": row[4], "closed_at": row[5]}
+                "payload": row[3], "approver": row[4], "closed_at": row[5],
+                "version": int(row[6] or 1), "updated_at": row[7],
+                "decided_by_id": row[8], "decision_comment": row[9],
+                "assignment_mode": row[10] or "any",
+                "assigned_approver_id": row[11],
+                "assigned_approver_name": row[12],
+                "assigned_at": row[13],
+                "assigned_by_id": row[14],
+                "reassignment_reason": row[15]}
 
     def transition_ticket(self, ticket_id: str, *, from_status: str,
-                          to_status: str, approver: str) -> bool:
+                          to_status: str, approver: str,
+                          approver_id: str | None = None,
+                          comment: str | None = None,
+                          expected_version: int | None = None) -> bool:
+        now = datetime.now().isoformat(timespec="seconds")
+        normalized_comment = (
+            (comment.strip()[:500] or None) if comment is not None else None
+        )
         with self.pool.connection() as conn:
             row = conn.execute(
-                "UPDATE approvals SET status=%s, approver=%s, closed_at=%s"
-                " WHERE ticket_id=%s AND status=%s RETURNING ticket_id",
-                (to_status, approver, None if to_status == "processing"
-                 else datetime.now().isoformat(timespec="seconds"),
-                 ticket_id, from_status)).fetchone()
+                "UPDATE approvals SET status=%s, approver=%s, closed_at=%s,"
+                " version=version+1, updated_at=%s,"
+                " decided_by_id=COALESCE(%s, decided_by_id),"
+                " decision_comment=COALESCE(%s, decision_comment)"
+                " WHERE ticket_id=%s AND status=%s"
+                " AND (%s::integer IS NULL OR version=%s) RETURNING ticket_id",
+                (to_status, approver,
+                 None if to_status in {"processing", "review", "pending"} else now,
+                 now, approver_id, normalized_comment,
+                 ticket_id, from_status, expected_version, expected_version)
+            ).fetchone()
         return row is not None
 
-    def close_ticket(self, ticket_id: str, status: str, approver: str) -> bool:
+    def close_ticket(self, ticket_id: str, status: str, approver: str,
+                     *, approver_id: str | None = None,
+                     comment: str | None = None,
+                     expected_version: int | None = None) -> bool:
         return self.transition_ticket(ticket_id, from_status="pending",
-                                      to_status=status, approver=approver)
+                                      to_status=status, approver=approver,
+                                      approver_id=approver_id, comment=comment,
+                                      expected_version=expected_version)
+
+    def assign_ticket(
+        self,
+        ticket_id: str,
+        *,
+        approver_id: str,
+        approver_name: str,
+        assigned_by_id: str | None,
+        reason: str,
+        expected_version: int | None = None,
+    ) -> bool:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                "UPDATE approvals SET assignment_mode='designated',"
+                " assigned_approver_id=%s, assigned_approver_name=%s,"
+                " assigned_at=%s, assigned_by_id=%s, reassignment_reason=%s,"
+                " updated_at=%s, version=version+1"
+                " WHERE ticket_id=%s AND status='pending'"
+                " AND (%s::integer IS NULL OR version=%s) RETURNING ticket_id",
+                (
+                    approver_id,
+                    approver_name,
+                    now,
+                    assigned_by_id,
+                    reason.strip()[:500],
+                    now,
+                    ticket_id,
+                    expected_version,
+                    expected_version,
+                ),
+            ).fetchone()
+        return row is not None
+
+    def stale_tickets(self, cutoff):
+        with self.pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT ticket_id,version,approver FROM approvals WHERE status='processing'"
+                " AND COALESCE(updated_at,created_at)<=%s ORDER BY updated_at LIMIT 100",
+                (cutoff,),
+            ).fetchall()
+        return [dict(ticket_id=t, version=v, approver=a) for t, v, a in rows]
 
     def pending_tickets(self) -> list[dict]:
         with self.pool.connection() as conn:
             rows = conn.execute(
-                "SELECT ticket_id, status, created_at, payload FROM approvals"
+                "SELECT ticket_id, status, created_at, payload, version,"
+                " approver, updated_at, decided_by_id, decision_comment,"
+                " assignment_mode, assigned_approver_id, assigned_approver_name,"
+                " assigned_at, assigned_by_id, reassignment_reason"
+                " FROM approvals"
                 " WHERE status='pending' ORDER BY created_at").fetchall()
         return [{"ticket_id": r[0], "status": r[1], "created_at": r[2],
-                 "payload": r[3]} for r in rows]
+                 "payload": r[3], "version": int(r[4] or 1),
+                 "approver": r[5], "updated_at": r[6],
+                 "decided_by_id": r[7], "decision_comment": r[8],
+                 "assignment_mode": r[9] or "any",
+                 "assigned_approver_id": r[10],
+                 "assigned_approver_name": r[11],
+                 "assigned_at": r[12],
+                 "assigned_by_id": r[13],
+                 "reassignment_reason": r[14]}
+                for r in rows]
+
+    def list_tickets(self, limit: int | None = 200) -> list[dict]:
+        size = None if limit is None else max(1, min(int(limit), 1000))
+        with self.pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT ticket_id, status, created_at, payload, approver,"
+                " closed_at, version, updated_at, decided_by_id, decision_comment,"
+                " assignment_mode, assigned_approver_id, assigned_approver_name,"
+                " assigned_at, assigned_by_id, reassignment_reason"
+                " FROM approvals ORDER BY created_at DESC, ticket_id DESC LIMIT %s",
+                (size,),
+            ).fetchall()
+        return [{
+            "ticket_id": row[0],
+            "status": row[1],
+            "created_at": row[2],
+            "payload": row[3],
+            "approver": row[4],
+            "closed_at": row[5],
+            "version": int(row[6] or 1),
+            "updated_at": row[7],
+            "decided_by_id": row[8],
+            "decision_comment": row[9],
+            "assignment_mode": row[10] or "any",
+            "assigned_approver_id": row[11],
+            "assigned_approver_name": row[12],
+            "assigned_at": row[13],
+            "assigned_by_id": row[14],
+            "reassignment_reason": row[15],
+        } for row in rows]
 
     def close(self) -> None:
         self.pool.close()

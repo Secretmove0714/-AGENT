@@ -7,6 +7,49 @@ from .models import Intent
 from .store import WAREHOUSES
 
 
+class ApproverAssignmentError(ValueError):
+    """指定审批人不满足工单仓库范围或上下文字段不完整。"""
+
+
+def prepare_ticket_assignment(
+    requested: dict | None,
+    intent: Intent | str,
+    slots: dict,
+) -> dict:
+    """生成写入工单的审批分配元数据。
+
+    requested 只能由服务端根据 approver_id 查库构造，不能直接来自浏览器。
+    """
+    if not requested:
+        return {
+            "assignment_mode": "any",
+            "assigned_approver_id": None,
+            "assigned_approver_name": None,
+            "assigned_at": None,
+            "assigned_by_id": None,
+        }
+    approver_id = str(requested.get("user_id") or "").strip()
+    approver_name = str(requested.get("nickname") or "").strip()
+    if not approver_id or not approver_name:
+        raise ApproverAssignmentError("指定审批人信息不完整")
+    scope = requested.get("warehouses")
+    required = required_warehouses(intent, slots)
+    if scope is not None:
+        allowed = {str(item) for item in scope}
+        denied = tuple(item for item in required if item not in allowed)
+        if denied:
+            raise ApproverAssignmentError(
+                "指定审批人无权审批仓库：" + "、".join(denied)
+            )
+    return {
+        "assignment_mode": "designated",
+        "assigned_approver_id": approver_id,
+        "assigned_approver_name": approver_name,
+        "assigned_at": None,
+        "assigned_by_id": requested.get("assigned_by_id"),
+    }
+
+
 def normalize_scope(
     warehouses: Iterable[str] | None,
 ) -> tuple[str, ...] | None:

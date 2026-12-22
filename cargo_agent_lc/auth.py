@@ -50,6 +50,13 @@ class AuthConfigurationError(RuntimeError):
     """认证环境变量缺失或不合法。"""
 
 
+class ApproverSelectionError(ValueError):
+    def __init__(self, reply: str, status_code: int = 403):
+        super().__init__(reply)
+        self.reply = reply
+        self.status_code = status_code
+
+
 @dataclass(frozen=True)
 class Identity:
     role: str
@@ -351,6 +358,66 @@ class AuthManager:
         if app_env in {"prod", "production"}:
             return ()
         return None
+
+    def _approver_scope(self, user: UserRecord) -> tuple[str, ...] | None:
+        return self._resolve_warehouses(user)
+
+    @staticmethod
+    def _public_approver(
+        user: UserRecord,
+        scope: tuple[str, ...] | None,
+    ) -> dict:
+        return {
+            "user_id": user.id,
+            "nickname": user.nickname,
+            "role": user.role,
+            "role_display_name": ROLE_DISPLAY_NAMES.get(user.role, "成员"),
+            "warehouses": list(scope) if scope is not None else list(WAREHOUSES),
+            "warehouse_scope_unrestricted": scope is None,
+            "avatar_url": f"/avatars/{user.id}" if user.avatar_filename else None,
+        }
+
+    def eligible_approvers(
+        self,
+        requester: Identity,
+        required_warehouses: tuple[str, ...] = (),
+    ) -> list[dict]:
+        required = tuple(str(item).upper() for item in required_warehouses if item)
+        rows: list[dict] = []
+        for user in self.users.list_all(limit=2000):
+            if user.id == requester.user_id:
+                continue
+            if user.role != "supervisor" or user.status != "active":
+                continue
+            scope = self._approver_scope(user)
+            if scope is not None and any(item not in scope for item in required):
+                continue
+            rows.append(self._public_approver(user, scope))
+        rows.sort(key=lambda item: (item["nickname"].casefold(), item["user_id"]))
+        return rows
+
+    def resolve_designated_approver(
+        self,
+        approver_id: str,
+        requester: Identity,
+        *,
+        allow_self: bool = False,
+    ) -> dict:
+        """由服务端按 ID 解析指定审批人，返回包含内部仓库范围的校验上下文。"""
+        user = self.users.get(approver_id)
+        if user is None:
+            raise ApproverSelectionError("指定审批人不存在", status_code=404)
+        if not allow_self and requester.user_id and requester.user_id == user.id:
+            raise ApproverSelectionError("不能指定自己为审批人", status_code=403)
+        if user.role != "supervisor" or user.status != "active":
+            raise ApproverSelectionError("指定用户不是有效审批人", status_code=403)
+        return {
+            "user_id": user.id,
+            "nickname": user.nickname,
+            "role": user.role,
+            "warehouses": self._approver_scope(user),
+            "assigned_by_id": requester.user_id,
+        }
 
     def revoke_all_sessions(self, user_id: str) -> bool:
         return self.users.invalidate_all_sessions(user_id)
